@@ -60,7 +60,13 @@ __all__ = [
     "references",
 ]
 
-BUILD_NAMES: Final = ("build.xml", "build.properties", "pom.xml", "build.gradle")
+BUILD_NAMES: Final = (
+    "build.xml",
+    "build.properties",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+)
 SEED_DESCRIPTORS: Final = ("ejb-jar.xml", "weblogic-ejb-jar.xml")
 
 # What a placeholder in a step's `target` looks like. Fixed strings, never a path.
@@ -82,18 +88,25 @@ ROLLING_SUMMARY_CHARS: Final = 3_000
 # These two refusals end the run; every other refusal on a read skips that file.
 _STOP_CODES: Final = frozenset({ErrorCode.RUN_BYTE_CAP, ErrorCode.FILE_COUNT_CAP})
 
-Kind = Literal["java", "xml", "jsp", "sql", "properties", "other"]
+# `gradle` is its own value rather than a reuse of `properties` or `xml`: `Kind` reaches the brief
+# only as the words in `coverage.unread_reason` ("3 gradle"), so a reader told "2 properties" for
+# unread build scripts would be told something false. The brief's schema holds that reason as free
+# text, so a new word widens no schema -- `test_every_kind_is_countable` pins that none is dropped.
+Kind = Literal["java", "xml", "jsp", "sql", "properties", "gradle", "other"]
 _KINDS: Final[Mapping[str, Kind]] = {
     ".java": "java",
     ".xml": "xml",
     ".jsp": "jsp",
     ".sql": "sql",
     ".properties": "properties",
+    ".gradle": "gradle",
 }
 
 
 def kind_of(path: str) -> Kind:
     """A fixed-vocabulary kind for a path, so a report can count files without naming them."""
+    if path.lower().endswith(".gradle.kts"):
+        return "gradle"
     suffix = path[path.rfind(".") :].lower() if "." in path.rsplit("/", 1)[-1] else ""
     return _KINDS.get(suffix, "other")
 
@@ -262,6 +275,20 @@ def references(path: str, text: str, files: Sequence[str]) -> list[str]:
     for name in files:
         children.setdefault(name.rpartition("/")[0], []).append(name)
 
+    # A path a file names is relative to that file's own directory, as in Ant and Gradle; only a
+    # miss there falls back to the sandbox root. A joined candidate is used only if it is a listed
+    # file or a directory with listed files, and the listing has no `..` segment, so a token like
+    # `../../etc/passwd` joins into something that matches nothing: it is never normalised.
+    base = path.rpartition("/")[0]
+
+    def by_path(name: str) -> list[str]:
+        for candidate in (f"{base}/{name}", name) if base else (name,):
+            if candidate in known:
+                return [candidate]
+            if candidate in children:
+                return sorted(children[candidate])
+        return []
+
     def by_class(dotted: str) -> list[str]:
         tail = dotted.replace(".", "/") + ".java"
         return [name for name in files if name == tail or name.endswith("/" + tail)]
@@ -276,13 +303,11 @@ def references(path: str, text: str, files: Sequence[str]) -> list[str]:
                 match = _IMPORT.match(piece)
                 if match:
                     found.append((number, offset, by_class(match.group(1))))
-            elif kind in ("xml", "properties"):
+            elif kind in ("xml", "properties", "gradle"):
                 for token in _PATH_TOKEN.finditer(piece):
-                    name = token.group(0).rstrip(".-")
-                    if name in known:
-                        found.append((number, offset + token.start(), [name]))
-                    elif name in children:
-                        found.append((number, offset + token.start(), sorted(children[name])))
+                    named = by_path(token.group(0).rstrip(".-"))
+                    if named:
+                        found.append((number, offset + token.start(), named))
                 for token in _CLASS_TOKEN.finditer(piece):
                     found.append((number, offset + token.start(), by_class(token.group(0))))
     for _, _, names in sorted(found, key=lambda item: item[:2]):

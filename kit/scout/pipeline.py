@@ -26,7 +26,7 @@ import logging
 import secrets as stdlib_secrets
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, get_args
 
 from agent_container.core.budget import Budget
 from agent_container.core.messages import Message, ModelRequest
@@ -36,7 +36,7 @@ from kit.core.errors import ErrorCode
 from kit.core.principals import Capability, assert_can
 from kit.core.sandbox import Sandbox
 from kit.scout.errors import ScoutError, ScoutReason
-from kit.scout.explore import Explorer, Step
+from kit.scout.explore import Explorer, Kind, Step
 from kit.scout.logline import log_line
 from kit.scout.prompt import MAX_OUTPUT_TOKENS, build_prompt
 from kit.scout.schema import Coverage, ScoutBrief, parse_brief
@@ -88,8 +88,7 @@ class ScoutResult:
 
 
 def _counts(by_kind: dict[Any, int]) -> str:
-    order = ("java", "xml", "jsp", "sql", "properties", "other")
-    return ", ".join(f"{by_kind[kind]} {kind}" for kind in order if kind in by_kind)
+    return ", ".join(f"{by_kind[kind]} {kind}" for kind in get_args(Kind) if kind in by_kind)
 
 
 def build_unread_reason(explorer: Explorer, *, dropped: tuple[Dropped, ...], not_shown: int) -> str:
