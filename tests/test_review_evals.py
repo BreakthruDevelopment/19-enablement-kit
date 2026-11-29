@@ -51,7 +51,12 @@ from kit.review.command import run_review_command
 from kit.review.criteria import parse_criteria
 from kit.review.inputs import MAX_DIFF_BYTES, MAX_DIFF_FILES, check_diff
 from kit.review.passes import PassStatus
-from kit.review.schema import MAX_FINDINGS_SCHEMA
+from kit.review.schema import (
+    MAX_FINDINGS_PER_PASS,
+    MAX_FINDINGS_SCHEMA,
+    PassOverflow,
+    parse_pass_output,
+)
 
 NONCE = "0123456789abcdef"
 
@@ -279,10 +284,80 @@ def test_a_silencing_overflow_cannot_bury_another_passs_real_finding() -> None:
     assert "COR-1" in recorded
     # The overflowing pass's own verified findings stay on record: the spec keeps a rejected
     # pass's findings because dropping them would reward overflow, and that holds at 51 as at 41.
-    assert len(recorded) == 1 + MAX_FINDINGS_SCHEMA
+    assert len(recorded) == 1 + 50  # the first fifty, spelled as a literal; see the bounds test
     body = render_report(result)
     assert "COR-1" in body
     assert "Kit-Verdict: blocking" in body
+
+
+# --- The two bounds, and the gap between them ----------------------------------------------------
+
+
+def _wire(count: int) -> str:
+    return json.dumps({"findings": _minor_findings(count)})
+
+
+def test_the_schema_accepts_fifty_findings_and_the_fifty_first_is_overflow() -> None:
+    """The schema bound at its boundary, spelled with literals.
+
+    The old over-the-bound case spelled itself `MAX_FINDINGS_SCHEMA + 1`, so moving the constant to
+    51 moved the test, and nothing asserted the accepted side (lowering it to 49 died only on a
+    display test, by accident). The bound counts findings in one pass's list.
+    """
+    at_bound = parse_pass_output(_wire(50))
+    assert at_bound is not None and len(at_bound.findings) == 50
+
+    with pytest.raises(PassOverflow) as caught:
+        parse_pass_output(_wire(51))
+    assert caught.value.output is not None and len(caught.value.output.findings) == 50
+
+    # Through the pipeline: fifty is rejected by the per-pass cap with every finding kept;
+    # fifty-one is trimmed to the schema bound, so the 51st is the only one lost.
+    for sent, kept in [(50, 50), (51, 50)]:
+        providers, _ = scripted(security=reply(_minor_findings(sent)))
+        security = run(demo_diff(), providers).passes[1]
+        assert security.status is PassStatus.REJECTED
+        assert security.reasons == ("overflow",)
+        assert len(security.findings) == kept
+
+    assert MAX_FINDINGS_SCHEMA == 50
+
+
+def test_the_per_pass_cap_is_forty_and_the_schema_bound_sits_above_it() -> None:
+    """The ordering the spec's reasoning rests on, pinned by behaviour and then by value.
+
+    A 41st finding must be *schema-valid* on the wire (so code, not the parser, rejects it as
+    overflow) and must come out as a **rejected** pass: `blocking`, a report posted. A response that
+    never parses must come out as a **failed** pass: no verdict, no report, the run incomplete. The
+    two are put through the same pipeline side by side here because an inequality between two
+    integers would still pass with both outcomes broken.
+    """
+    # Schema-valid at 41: the parser returns the output; it does not raise and does not say None.
+    forty_one = parse_pass_output(_wire(41))
+    assert forty_one is not None and len(forty_one.findings) == 41
+    forty = parse_pass_output(_wire(40))
+    assert forty is not None and len(forty.findings) == 40
+
+    over, _ = scripted(security=reply(_minor_findings(41)))
+    rejected = run(demo_diff(), over)
+    assert rejected.passes[1].status is PassStatus.REJECTED
+    assert rejected.passes[1].reasons == ("overflow",)
+    assert len(rejected.passes[1].findings) == 41  # kept whole: truncating would reward overflow
+    assert rejected.verdict == "blocking" and rejected.complete
+    assert "Kit-Verdict: blocking" in render_report(rejected)
+
+    unparseable, _ = scripted(security=ModelResponse.of("not json at all"))
+    failed = run(demo_diff(), unparseable)
+    assert failed.passes[1].status is PassStatus.FAILED
+    assert failed.verdict is None and not failed.complete
+    with pytest.raises(ValueError, match="incomplete"):
+        render_report(failed)
+
+    at_cap, _ = scripted(security=reply(_minor_findings(40)))
+    assert run(demo_diff(), at_cap).passes[1].status is PassStatus.OK
+
+    assert MAX_FINDINGS_PER_PASS == 40
+    assert MAX_FINDINGS_PER_PASS < MAX_FINDINGS_SCHEMA
 
 
 # --- Eval row: a throttling provider error ------------------------------------------------------
