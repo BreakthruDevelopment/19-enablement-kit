@@ -79,9 +79,6 @@ _STRICT = ConfigDict(extra="forbid", frozen=True)
 
 # Keys a model may send that code never reads. They are dropped, not refused.
 _DISCARDED: Final = ("severity", "verdict")
-# Top-level only. The prompt's format line still shows `"passes_run": [str]`, and replies recorded
-# before the field was deleted carry it; under `extra="forbid"` it would be a parse failure.
-_DISCARDED_TOP: Final = ("passes_run",)
 
 
 class Finding(BaseModel):
@@ -151,7 +148,7 @@ def parse_pass_output(text: str) -> PassOutput | None:
     overflowed = isinstance(findings_value, list) and len(findings_value) > MAX_FINDINGS_SCHEMA
     if overflowed and isinstance(findings_value, list):
         data["findings"] = findings_value[:MAX_FINDINGS_SCHEMA]
-    for key in (*_DISCARDED, *_DISCARDED_TOP):
+    for key in _DISCARDED:
         data.pop(key, None)
     findings = data.get("findings")
     if isinstance(findings, list):

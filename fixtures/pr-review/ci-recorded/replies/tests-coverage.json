@@ -3,7 +3,7 @@
   "replies": [
     {
       "stop_reason": "end_turn",
-      "text": "{\"findings\": [], \"passes_run\": [\"tests-coverage\"]}",
+      "text": "{\"findings\": []}",
       "usage": {
         "input_tokens": 0,
         "output_tokens": 0

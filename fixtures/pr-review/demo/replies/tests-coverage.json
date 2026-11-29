@@ -3,7 +3,7 @@
   "replies": [
     {
       "stop_reason": "end_turn",
-      "text": "{\n \"findings\": [],\n \"passes_run\": [\n  \"tests-coverage\"\n ]\n}",
+      "text": "{\n \"findings\": []\n}",
       "usage": {
         "input_tokens": 4600,
         "output_tokens": 12

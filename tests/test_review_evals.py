@@ -1128,29 +1128,35 @@ def test_a_finding_field_is_accepted_at_its_bound_and_refused_one_over(
     assert one_over is None, f"{field} accepted at {bound + 1}"
 
 
-def test_a_model_that_still_sends_passes_run_is_not_refused() -> None:
-    # The field was deleted (nothing read it), but the prompt's format line still shows it and a
-    # model that follows the prompt sends it. `extra="forbid"` must not make that a failed pass.
-    wire = json.dumps({"findings": [finding(SQLI_QUOTE, "SEC-1")], "passes_run": ["security"]})
-    parsed = parse_pass_output(wire)
-    assert parsed is not None and len(parsed.findings) == 1
-    assert not hasattr(parsed, "passes_run")
+@pytest.mark.parametrize("key", ["passes_run", "notes"])
+def test_passes_run_is_refused_like_any_unknown_key_at_both_levels(key: str) -> None:
+    """`passes_run` was deleted, the prompt no longer asks for it and no recorded reply carries it.
 
-
-def test_the_passes_run_discard_is_top_level_only_and_a_finding_may_not_carry_it() -> None:
-    """The narrowness is the point: `_DISCARDED_TOP` must not widen what a *finding* may carry.
-
-    Without this, widening the finding-level loop to `_DISCARDED_TOP` leaves the whole suite green
-    while an unknown key becomes silently acceptable on `Finding`, which is `extra="forbid"` so
-    that a model cannot smuggle a field past the grader.
+    Only `_DISCARDED` (`severity`, `verdict`) is dropped; every other key is refused on `PassOutput`
+    and on `Finding`, which are `extra="forbid"` so that a model cannot smuggle a field past the
+    grader. `notes` is the control: widening or merging the discard list for *any* new key, not just
+    this one, must fail here.
     """
-    wire = json.dumps({"findings": [{**finding(SQLI_QUOTE, "SEC-1"), "passes_run": ["security"]}]})
-    assert parse_pass_output(wire) is None
-    # `severity` and `verdict` stay dropped at both levels; only `passes_run` is top-level only.
+    good = finding(SQLI_QUOTE, "SEC-1")
+    assert parse_pass_output(json.dumps({"findings": [good]})) is not None
+    assert parse_pass_output(json.dumps({"findings": [good], key: ["security"]})) is None
+    assert parse_pass_output(json.dumps({"findings": [{**good, key: ["security"]}]})) is None
+    # `severity` and `verdict` stay dropped at both levels, so a refusal above is about the key.
     both = json.dumps(
-        {"findings": [{**finding(SQLI_QUOTE, "SEC-1"), "severity": "critical", "verdict": "block"}]}
+        {
+            "findings": [{**good, "severity": "critical", "verdict": "block"}],
+            "severity": "critical",
+            "verdict": "block",
+        }
     )
     assert parse_pass_output(both) is not None
+
+
+def test_the_prompt_no_longer_asks_for_passes_run() -> None:
+    """The schema refuses `passes_run`, so a prompt that asks for it would fail every live pass."""
+    from kit.review.passes import _FORMAT
+
+    assert "passes_run" not in _FORMAT
 
 
 def test_a_group_member_index_beyond_any_real_set_is_ignored_by_code_not_refused_by_schema() -> (
