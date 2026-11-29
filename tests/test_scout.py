@@ -16,7 +16,7 @@ import re
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, Final, cast
 
 import pytest
 from agent_container.core.budget import Budget
@@ -288,15 +288,111 @@ def test_a_minified_descriptor_on_one_line_is_still_followed(tmp_path: Path) -> 
 
 def test_kind_of_is_a_closed_vocabulary() -> None:
     assert [
-        kind_of(p) for p in ("a/B.java", "x.XML", "w/i.jsp", "s.sql", "p.properties", "Makefile")
+        kind_of(p)
+        for p in (
+            "a/B.java",
+            "x.XML",
+            "w/i.jsp",
+            "s.sql",
+            "p.properties",
+            "build.gradle",
+            "Makefile",
+        )
     ] == [
         "java",
         "xml",
         "jsp",
         "sql",
         "properties",
+        "gradle",
         "other",
     ]
+
+
+# -- what a build file names: its own module, and a Gradle seed (#22) ---------------------------
+#
+# Neither case is reachable from `sample/legacy-oms/`, which is a flat Ant tree with no `.gradle`
+# file -- which is why 19.8's suite caught neither. Both fixtures are built here at test time, the
+# way 19.8 builds its symlink fixtures, rather than added to the committed sample: the sample is
+# asserted byte for byte against its generator.
+
+_NESTED: Final = ("module/build.xml", "module/src/Thing.java", "src/Unrelated.java")
+
+
+def test_a_nested_build_file_names_files_in_its_own_module() -> None:
+    """The misattribution case, and the more serious of #22's two findings.
+
+    `known` and `children` are keyed on sandbox-root-relative paths, but `module/build.xml` naming
+    `src` means `module/src`. Matched root-relative, that reference missed where no root-level
+    `src/` existed -- and where one did, it enqueued that unrelated directory instead. A brief
+    citing files from the wrong module is worse than one citing fewer files.
+    """
+    named = references("module/build.xml", "<property name='s' value='src'/>", _NESTED)
+    assert named == ["module/src/Thing.java"]
+    assert "src/Unrelated.java" not in named
+
+
+def test_a_path_from_the_build_root_still_resolves_from_a_nested_file() -> None:
+    """The fallback, which is why own-directory-first is not own-directory-only.
+
+    A descriptor naming a path from the build root (an Ant `${basedir}`-style layout) is ordinary,
+    so dropping the root candidate would trade one miss for another. This test passes before the
+    fix as well as after -- it is here to keep the fallback, not to prove the fix.
+    """
+    named = references("dd/ejb-jar.xml", "<p>src</p>", ("dd/ejb-jar.xml", "src/Thing.java"))
+    assert named == ["src/Thing.java"]
+
+
+def test_a_gradle_build_file_yields_the_references_it_names() -> None:
+    """#22's first finding: `build.gradle` is a seed whose references were never extracted.
+
+    `.gradle` fell to kind `other`, so neither branch of `references` ran: a Gradle-only project
+    had its one seed read and the walk stopped there, with no source evidence reaching the model
+    at all. Decided in favour of extracting rather than dropping the seed -- see the PR.
+    """
+    named = references(
+        "build.gradle",
+        "sourceSets { main { java { srcDirs = ['src'] } } }",
+        ("build.gradle", "src/Thing.java"),
+    )
+    assert named == ["src/Thing.java"]
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def test_the_exploration_follows_a_nested_build_file_into_its_own_module(tmp_path: Path) -> None:
+    """The same finding end to end, through `Explorer`, not just the pure function."""
+    root = tmp_path / "estate"
+    _write(root / "module" / "build.xml", "<project><property name='s' value='src'/></project>\n")
+    _write(
+        root / "module" / "src" / "Thing.java",
+        'package m;\nclass Thing { Object o = naming.lookup("java:comp/env/jdbc/X"); }\n',
+    )
+    _write(root / "src" / "Unrelated.java", "package u;\nclass Unrelated {}\n")
+
+    explorer = Explorer(open_sandbox(ENGINEER, root))
+    explorer.explore()
+    read = [step.target for step in explorer.steps if step.action == "read"]
+
+    assert "module/src/Thing.java" in read
+    # Nothing else names it, so the unrelated root-level directory stays unread. Before the fix
+    # these two assertions were exactly inverted.
+    assert "src/Unrelated.java" not in read
+
+
+def test_the_exploration_follows_a_gradle_seed_into_the_source_it_names(tmp_path: Path) -> None:
+    root = tmp_path / "gradle-only"
+    _write(root / "build.gradle", "sourceSets { main { java { srcDirs = ['src'] } } }\n")
+    _write(root / "src" / "Thing.java", "package g;\nclass Thing {}\n")
+
+    explorer = Explorer(open_sandbox(ENGINEER, root))
+    explorer.explore()
+    read = [step.target for step in explorer.steps if step.action == "read"]
+
+    assert read == ["build.gradle", "src/Thing.java"]
 
 
 # -- verification -------------------------------------------------------------------------------

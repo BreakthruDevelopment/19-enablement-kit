@@ -82,14 +82,21 @@ ROLLING_SUMMARY_CHARS: Final = 3_000
 # These two refusals end the run; every other refusal on a read skips that file.
 _STOP_CODES: Final = frozenset({ErrorCode.RUN_BYTE_CAP, ErrorCode.FILE_COUNT_CAP})
 
-Kind = Literal["java", "xml", "jsp", "sql", "properties", "other"]
+Kind = Literal["java", "xml", "jsp", "sql", "properties", "gradle", "other"]
 _KINDS: Final[Mapping[str, Kind]] = {
     ".java": "java",
     ".xml": "xml",
     ".jsp": "jsp",
     ".sql": "sql",
     ".properties": "properties",
+    ".gradle": "gradle",
 }
+
+# The kinds `references` extracts path and class tokens from. `build.gradle` is a seed in
+# `BUILD_NAMES`, and before `.gradle` was a kind of its own it fell to `other`, so neither
+# extraction branch ran: a Gradle-only project had its one seed read and then stopped, and the
+# model got no source evidence at all while `coverage` reported a tidy single-file run.
+_TOKEN_KINDS: Final[frozenset[Kind]] = frozenset({"xml", "properties", "gradle"})
 
 
 def kind_of(path: str) -> Kind:
@@ -241,6 +248,9 @@ def references(path: str, text: str, files: Sequence[str]) -> list[str]:
     the text that is not in the listing -- `/etc/passwd`, `.env`, `../x` -- matches nothing, and the
     string is dropped here without being kept anywhere. Pure: it opens nothing.
 
+    A path token is resolved against `path`'s own directory before the sandbox root, so a nested
+    build file names files in its own module. See `listed_as` below for why the root fallback stays.
+
     Every name found is returned; `MAX_REFERENCES_PER_FILE` is the caller's. Capping here would
     discard names with nothing left to count them by, and the file they pointed at would then be
     indistinguishable from one no build file, descriptor or class ever named -- a false reason in
@@ -262,6 +272,35 @@ def references(path: str, text: str, files: Sequence[str]) -> list[str]:
     for name in files:
         children.setdefault(name.rpartition("/")[0], []).append(name)
 
+    # Every key of `known` and `children` is relative to the sandbox root, but a path a build file
+    # or descriptor names is relative to **its own** directory: `module/build.xml` naming `src`
+    # means `module/src`. Matching root-relative only meant that reference missed -- and, where a
+    # root-level `src/` also existed, enqueued that unrelated directory instead, which is a brief
+    # citing files from the wrong module rather than merely citing fewer. `_seeds` selects nested
+    # build files deliberately, so this is reachable by design.
+    #
+    # Own directory first, then the root. The root fallback is kept because a descriptor naming a
+    # path from the build root (an Ant `${basedir}`-style layout) is ordinary too, and dropping it
+    # would trade one miss for another. For a file at the root the two candidates are the same
+    # string, so nothing about a flat tree changes.
+    parent = path.rpartition("/")[0]
+
+    def listed_as(name: str) -> list[str]:
+        """`name` as paths from the listing, the naming file's own directory first.
+
+        Not called `resolve`: that name is in `FORBIDDEN_CALLS` in the scout's
+        touches-the-filesystem-only-through-the-sandbox guard, which matches on the call name
+        alone and so cannot tell this pure lookup from `Path.resolve`. The guard is right to be
+        blunt, so the helper is renamed rather than the guard loosened.
+        """
+        candidates = [f"{parent}/{name}", name] if parent else [name]
+        for candidate in candidates:
+            if candidate in known:
+                return [candidate]
+            if candidate in children:
+                return sorted(children[candidate])
+        return []
+
     def by_class(dotted: str) -> list[str]:
         tail = dotted.replace(".", "/") + ".java"
         return [name for name in files if name == tail or name.endswith("/" + tail)]
@@ -276,13 +315,11 @@ def references(path: str, text: str, files: Sequence[str]) -> list[str]:
                 match = _IMPORT.match(piece)
                 if match:
                     found.append((number, offset, by_class(match.group(1))))
-            elif kind in ("xml", "properties"):
+            elif kind in _TOKEN_KINDS:
                 for token in _PATH_TOKEN.finditer(piece):
-                    name = token.group(0).rstrip(".-")
-                    if name in known:
-                        found.append((number, offset + token.start(), [name]))
-                    elif name in children:
-                        found.append((number, offset + token.start(), sorted(children[name])))
+                    names = listed_as(token.group(0).rstrip(".-"))
+                    if names:
+                        found.append((number, offset + token.start(), names))
                 for token in _CLASS_TOKEN.finditer(piece):
                     found.append((number, offset + token.start(), by_class(token.group(0))))
     for _, _, names in sorted(found, key=lambda item: item[:2]):
