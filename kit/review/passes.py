@@ -350,7 +350,10 @@ async def run_finding_pass(
         # Schema-valid in shape, over the bound: rejected, not failed. See `PassOverflow`. The
         # findings it did raise are still graded and recorded -- dropping them would reward
         # overflow -- and `grade` adds the overflow reason itself, since the trimmed set is still
-        # over the per-pass cap.
+        # over the per-pass cap. That holds ONLY while `MAX_FINDINGS_SCHEMA` is strictly above
+        # `MAX_FINDINGS_PER_PASS`: `grade` sees the list already trimmed to the schema bound, so
+        # with the two equal `40 > 40` is false and the pass would grade clean, dropping the
+        # 41st finding with no verdict (fail-open). See the `schema` module docstring.
         if overflow.output is None:
             return PassResult(name, PassStatus.REJECTED, reasons=(RejectReason.OVERFLOW.value,))
         return grade(name, criteria, diff, overflow.output)

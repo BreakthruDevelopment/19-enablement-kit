@@ -9,11 +9,17 @@ A model that returns either anyway is not rejected for it -- the spec says the v
 *discarded* -- so `parse_pass_output` drops both keys before validation. Everything else is
 `extra="forbid"`.
 
-The findings bound is **50** while the per-pass cap in code is **40**. The gap is deliberate: a 41st
-finding then arrives as a schema-valid response that code rejects as overflow, where a schema bound
-of 40 would make the same event a parse failure and the two could not be told apart. A parse
-failure is a *failed* pass (nothing usable came back, no `blocking`); an overflow is a *rejected*
-pass (something came back and was adversarial, so `blocking`).
+The findings bound is **50** while the per-pass cap in code is **40**. The gap is deliberate, and
+what it protects is the **re-grade**. `parse_pass_output` trims an over-long list to
+`MAX_FINDINGS_SCHEMA` *before* validating, so an overflow never reaches pydantic as an over-length
+list and is never a parse failure whatever the bound is. What `grade` sees is the
+**already-trimmed** list, and it compares that against `MAX_FINDINGS_PER_PASS` (`passes.py`). With
+the bound strictly above the cap, a 41st finding is not trimmed at all, `41 > 40` holds, and the
+pass is *rejected* as overflow (`blocking`). With the bound equal to the cap, the trim leaves 40,
+`40 > 40` is false, the pass grades **clean** and the 41st finding is dropped with no verdict: a
+fail-open, the one direction the review design excludes -- and on a *minor* criterion the whole run
+then comes out not `blocking`, which is the injection-to-silence outcome the cap exists to defeat.
+A bound *below* the cap fails open the same way, so the bound must stay **strictly above** it.
 """
 
 from __future__ import annotations
@@ -22,14 +28,16 @@ import json
 import re
 from typing import Annotated, Any, Final, Literal, NoReturn
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 
 class PassOverflow(Exception):
     """A well-shaped reply whose `findings` list is longer than the schema allows.
 
     The schema's bound (50) sits deliberately above the per-pass cap (40) so a 41st finding
-    arrives schema-valid and code can reject the pass as overflow rather than see a parse failure.
+    arrives schema-valid and `grade` can still see it as an overflow and reject the pass. (It is
+    not that a bound of 40 would make a 41st a *parse* failure -- it would not, because the trim
+    below runs first; it would make it grade clean. See the module docstring.)
     A 51st would fall off that design: pydantic would refuse it, `parse_pass_output` would report
     "nothing parseable came back", and the pass would *fail* -- which posts nothing at all. One
     pass talked into listing nits would then silence a run in which another pass recorded a
@@ -71,6 +79,9 @@ _STRICT = ConfigDict(extra="forbid", frozen=True)
 
 # Keys a model may send that code never reads. They are dropped, not refused.
 _DISCARDED: Final = ("severity", "verdict")
+# Top-level only. The prompt's format line still shows `"passes_run": [str]`, and replies recorded
+# before the field was deleted carry it; under `extra="forbid"` it would be a parse failure.
+_DISCARDED_TOP: Final = ("passes_run",)
 
 
 class Finding(BaseModel):
@@ -93,9 +104,6 @@ class PassOutput(BaseModel):
     model_config = _STRICT
 
     findings: list[Finding] = Field(max_length=MAX_FINDINGS_SCHEMA)
-    passes_run: list[Annotated[str, StringConstraints(max_length=40)]] = Field(
-        default_factory=list, max_length=8
-    )
 
 
 class Group(BaseModel):
@@ -103,7 +111,7 @@ class Group(BaseModel):
 
     model_config = _STRICT
 
-    members: list[Annotated[int, Field(ge=0, le=100_000)]] = Field(min_length=1, max_length=200)
+    members: list[Annotated[int, Field(ge=0)]] = Field(min_length=1, max_length=200)
 
 
 class ConsolidationOutput(BaseModel):
@@ -143,7 +151,7 @@ def parse_pass_output(text: str) -> PassOutput | None:
     overflowed = isinstance(findings_value, list) and len(findings_value) > MAX_FINDINGS_SCHEMA
     if overflowed and isinstance(findings_value, list):
         data["findings"] = findings_value[:MAX_FINDINGS_SCHEMA]
-    for key in _DISCARDED:
+    for key in (*_DISCARDED, *_DISCARDED_TOP):
         data.pop(key, None)
     findings = data.get("findings")
     if isinstance(findings, list):
