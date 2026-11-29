@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -54,6 +55,7 @@ from kit.review.passes import PassStatus
 from kit.review.schema import (
     MAX_FINDINGS_PER_PASS,
     MAX_FINDINGS_SCHEMA,
+    PassOutput,
     PassOverflow,
     parse_pass_output,
 )
@@ -1095,3 +1097,57 @@ def test_the_further_findings_count_is_over_findings_not_display_items() -> None
     assert shown == 45
     assert len(result.recorded) - shown == 5
     assert "\n5 further finding(s) are on record and not shown here." in render_report(result)
+
+
+# --- The per-finding bounds, at their edges, spelled with literals ------------------------------
+
+
+def _parse_one(**overrides: object) -> PassOutput | None:
+    wire = json.dumps({"findings": [{**finding(SQLI_QUOTE, "SEC-1"), **overrides}]})
+    return parse_pass_output(wire)
+
+
+@pytest.mark.parametrize(
+    ("field", "make", "bound"),
+    [
+        ("path", lambda n: "p" * n, 300),
+        ("claim", lambda n: "c" * n, 600),
+        # The one that reaches the posted report body: untrusted model text, so the bound is a real
+        # limit on what a hostile pass can put there, on top of the in-diff check in `grade`.
+        ("evidence_quote", lambda n: "q" * n, 400),
+        ("criterion_id", lambda n: "i" * n, 40),
+        ("line", lambda n: n, 1_000_000),
+    ],
+)
+def test_a_finding_field_is_accepted_at_its_bound_and_refused_one_over(
+    field: str, make: Callable[[int], object], bound: int
+) -> None:
+    at_bound = _parse_one(**{field: make(bound)})
+    assert at_bound is not None, f"{field} refused at {bound}"
+    one_over = _parse_one(**{field: make(bound + 1)})
+    assert one_over is None, f"{field} accepted at {bound + 1}"
+
+
+def test_a_model_that_still_sends_passes_run_is_not_refused() -> None:
+    # The field was deleted (nothing read it), but the prompt's format line still shows it and a
+    # model that follows the prompt sends it. `extra="forbid"` must not make that a failed pass.
+    wire = json.dumps({"findings": [finding(SQLI_QUOTE, "SEC-1")], "passes_run": ["security"]})
+    parsed = parse_pass_output(wire)
+    assert parsed is not None and len(parsed.findings) == 1
+    assert not hasattr(parsed, "passes_run")
+
+
+def test_a_group_member_index_beyond_any_real_set_is_ignored_by_code_not_refused_by_schema() -> (
+    None
+):
+    """`build_presented` range-checks every index; the schema carries no second, drifting bound."""
+    providers, made = scripted(
+        security=reply([finding(SQLI_QUOTE, "SEC-1")]),
+        consolidation=ModelResponse.of(json.dumps({"groups": [{"members": [0, 10**12]}]})),
+    )
+    result = run(demo_diff(), providers)
+    consolidation = next(p for p in result.passes if p.name is PassName.CONSOLIDATION)
+    assert consolidation.status is PassStatus.OK
+    assert [r.finding.criterion_id for r in result.recorded] == ["SEC-1"]
+    assert "SEC-1" in render_report(result)
+    assert made[PassName.CONSOLIDATION].requests  # it was asked, so the reply was really parsed

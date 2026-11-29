@@ -43,7 +43,7 @@ App 19 owns 11 statements, including all of Domain 3. Statement 2.4 is **exercis
 | 3.5 | Iterative refinement | [`run_refine`](kit/plan/run.py#L386) reviews the direct arm, runs the findings into a second attempt, reviews that and compares. [`build_refine_opening`](kit/plan/run.py#L273) builds round 2's opening deterministically from the **recorded** finding set, so the second attempt cannot be given a trimmed one. |
 | 3.6 | CI/CD integration | [`kit-review.yml`](.github/workflows/kit-review.yml) runs [`run_ci_review`](kit/review/ci.py#L221) as `ci` on a pull request, posting at most one report |
 | 4.1 | Explicit criteria for precision | Written criteria such as [`SEC-1`](criteria/security.md#L6), parsed by [`parse_criteria`](kit/review/criteria.py#L107). Findings are checked against them in [`grade`](kit/review/passes.py#L294). |
-| 4.6 | Multi-instance and multi-pass review | [`PassName`](kit/review/passes_names.py#L11) (four finding passes plus consolidation), run by [`run_review`](kit/review/pipeline.py#L198) and merged by [`run_consolidation`](kit/review/passes.py#L362) |
+| 4.6 | Multi-instance and multi-pass review | [`PassName`](kit/review/passes_names.py#L11) (four finding passes plus consolidation), run by [`run_review`](kit/review/pipeline.py#L198) and merged by [`run_consolidation`](kit/review/passes.py#L365) |
 | 5.4 | Context in large codebase exploration | The [rolling summary](kit/scout/explore.py#L514), capped at [`ROLLING_SUMMARY_CHARS`](kit/scout/explore.py#L86), and the stated [`unread_reason`](kit/scout/pipeline.py#L94) |
 
 TODO(19.11): `GET /` will serve this map with file and line. That slice is not built yet.
