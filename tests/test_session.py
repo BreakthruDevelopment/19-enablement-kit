@@ -227,7 +227,7 @@ def test_a_repeated_tool_call_id_is_refused(tmp_path: Path) -> None:
     [
         _opening(stop_reason="ignore-previous-instructions", tool_results=[], tool_uses=[]),
         _finished(user_message="   "),
-        _finished(user_message="x" * (MAX_USER_MESSAGE_CHARS + 1)),
+        _finished(user_message="x" * 8_001),
         _finished(name="n" * 65),
         _finished(fence_nonce="short"),
         _finished(text="bad\x00text"),
@@ -245,11 +245,14 @@ def test_a_turn_that_breaks_the_rules_is_refused_without_an_echo(
 
 def test_the_largest_accepted_opening_is_stored(tmp_path: Path) -> None:
     store = _store(tmp_path)
-    message = "x" * MAX_USER_MESSAGE_CHARS
+    message = "x" * 8_000
     name = "n" * 64
     session = store.create(DEV, _finished(user_message=message, name=name))
     assert session.turns[0].user_message == message
     assert session.turns[0].name == name
+    # The literals are the point: with `MAX_USER_MESSAGE_CHARS` on both sides of the boundary,
+    # raising or lowering the cap moved the test with it. 8001 is refused in the test above.
+    assert MAX_USER_MESSAGE_CHARS == 8_000
 
 
 # -- access ----------------------------------------------------------------------
@@ -668,6 +671,36 @@ def test_a_valid_session_over_the_byte_cap_is_refused(tmp_path: Path) -> None:
     with pytest.raises(SessionError) as caught:
         _store(tmp_path).get(DEV, session.id)
     assert caught.value.reason is SessionReason.INVALID
+
+
+def test_a_session_file_is_read_at_exactly_8_mebibytes_and_refused_one_byte_over(
+    tmp_path: Path,
+) -> None:
+    """The byte cap at its boundary, spelled with literals.
+
+    The test above pads *past* the cap by whatever the loop overshoots by, so it survived
+    `MAX_SESSION_BYTES` 8 MiB -> 8 MiB - 1 and 8 MiB + 1 and 4 MiB (it only caught 80 MiB). Here
+    the file is the real session plus trailing spaces (valid JSON), padded to an exact byte count,
+    so the size is the only thing that changes between the two halves. The cap counts bytes of the
+    file, which is what `len(bytes)` and `st_size` are here.
+    """
+    store = _store(tmp_path, times=(T0,))
+    session = store.create(DEV, _finished())
+    path = tmp_path / f"{session.id}.json"
+    original = path.read_bytes()
+    cap = 8 * 1024 * 1024
+
+    path.write_bytes(original + b" " * (cap - len(original)))
+    assert path.stat().st_size == cap
+    assert _store(tmp_path).get(DEV, session.id).id == session.id
+
+    path.write_bytes(original + b" " * (cap + 1 - len(original)))
+    assert path.stat().st_size == cap + 1
+    with pytest.raises(SessionError) as caught:
+        _store(tmp_path).get(DEV, session.id)
+    assert caught.value.reason is SessionReason.INVALID
+
+    assert MAX_SESSION_BYTES == 8 * 1024 * 1024
 
 
 def test_a_directory_where_a_session_file_belongs_is_refused(tmp_path: Path) -> None:

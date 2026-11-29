@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from agent_container.core.loop import MAX_USER_MESSAGE_CHARS
 from pydantic import ValidationError
 
 from kit.cli import main
@@ -805,6 +806,38 @@ def test_findings_too_large_for_one_opening_are_refused() -> None:
     with pytest.raises(PlanError) as refusal:
         build_refine_opening(TASK, "+x\n" * 5_000, (), "fencetest12345678")
     assert refusal.value.reason is PlanReason.REFINE_TOO_LARGE
+
+
+def test_a_refine_opening_is_accepted_at_8000_characters_and_refused_at_8001() -> None:
+    """The opening cap at its boundary, spelled with literals.
+
+    The patch is padded so the finished message is exactly 8000 characters (`len` of a `str`,
+    which is the unit `build_refine_opening` counts), then one more. The test above sits at 15,000
+    and so survived `MAX_USER_MESSAGE_CHARS` 8,000 -> 7,999 and -> 8,001 unchanged.
+    """
+    nonce = "fencetest12345678"
+    base = len(build_refine_opening(TASK, "", (), nonce))
+    assert base < 8_000, "the fixed part of the opening alone is over the cap"
+
+    at_cap = build_refine_opening(TASK, "p" * (8_000 - base), (), nonce)
+    assert len(at_cap) == 8_000
+    with pytest.raises(PlanError) as refusal:
+        build_refine_opening(TASK, "p" * (8_001 - base), (), nonce)
+    assert refusal.value.reason is PlanReason.REFINE_TOO_LARGE
+    assert MAX_USER_MESSAGE_CHARS == 8_000
+
+
+def test_the_recordings_bound_the_task_and_the_user_message_at_8000_characters() -> None:
+    for name, model, field in (
+        ("plan.json", PlanRecording, "task"),
+        ("refine.json", RefineRecording, "user_message"),
+    ):
+        data = json.loads((DEMO / name).read_text("utf-8"))
+        data[field] = "t" * 8_000
+        model.model_validate(data)
+        data[field] = "t" * 8_001
+        with pytest.raises(ValidationError):
+            model.model_validate(data)
 
 
 # -- the CLI -------------------------------------------------------------------------------------
