@@ -1137,6 +1137,22 @@ def test_a_model_that_still_sends_passes_run_is_not_refused() -> None:
     assert not hasattr(parsed, "passes_run")
 
 
+def test_the_passes_run_discard_is_top_level_only_and_a_finding_may_not_carry_it() -> None:
+    """The narrowness is the point: `_DISCARDED_TOP` must not widen what a *finding* may carry.
+
+    Without this, widening the finding-level loop to `_DISCARDED_TOP` leaves the whole suite green
+    while an unknown key becomes silently acceptable on `Finding`, which is `extra="forbid"` so
+    that a model cannot smuggle a field past the grader.
+    """
+    wire = json.dumps({"findings": [{**finding(SQLI_QUOTE, "SEC-1"), "passes_run": ["security"]}]})
+    assert parse_pass_output(wire) is None
+    # `severity` and `verdict` stay dropped at both levels; only `passes_run` is top-level only.
+    both = json.dumps(
+        {"findings": [{**finding(SQLI_QUOTE, "SEC-1"), "severity": "critical", "verdict": "block"}]}
+    )
+    assert parse_pass_output(both) is not None
+
+
 def test_a_group_member_index_beyond_any_real_set_is_ignored_by_code_not_refused_by_schema() -> (
     None
 ):

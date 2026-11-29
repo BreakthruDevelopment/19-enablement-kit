@@ -14,10 +14,12 @@ what it protects is the **re-grade**. `parse_pass_output` trims an over-long lis
 `MAX_FINDINGS_SCHEMA` *before* validating, so an overflow never reaches pydantic as an over-length
 list and is never a parse failure whatever the bound is. What `grade` sees is the
 **already-trimmed** list, and it compares that against `MAX_FINDINGS_PER_PASS` (`passes.py`). With
-the bound strictly above the cap, a 41st finding survives the trim, `41 > 40` holds, and the pass is
-*rejected* as overflow (`blocking`). With the bound equal to the cap, the trim leaves 40, `40 > 40`
-is false, the pass grades **clean** and the 41st finding is dropped with no verdict: a fail-open,
-the one direction the review design excludes. So the bound must stay strictly above the cap.
+the bound strictly above the cap, a 41st finding is not trimmed at all, `41 > 40` holds, and the
+pass is *rejected* as overflow (`blocking`). With the bound equal to the cap, the trim leaves 40,
+`40 > 40` is false, the pass grades **clean** and the 41st finding is dropped with no verdict: a
+fail-open, the one direction the review design excludes -- and on a *minor* criterion the whole run
+then comes out not `blocking`, which is the injection-to-silence outcome the cap exists to defeat.
+A bound *below* the cap fails open the same way, so the bound must stay **strictly above** it.
 """
 
 from __future__ import annotations
@@ -33,7 +35,9 @@ class PassOverflow(Exception):
     """A well-shaped reply whose `findings` list is longer than the schema allows.
 
     The schema's bound (50) sits deliberately above the per-pass cap (40) so a 41st finding
-    arrives schema-valid and code can reject the pass as overflow rather than see a parse failure.
+    arrives schema-valid and `grade` can still see it as an overflow and reject the pass. (It is
+    not that a bound of 40 would make a 41st a *parse* failure -- it would not, because the trim
+    below runs first; it would make it grade clean. See the module docstring.)
     A 51st would fall off that design: pydantic would refuse it, `parse_pass_output` would report
     "nothing parseable came back", and the pass would *fail* -- which posts nothing at all. One
     pass talked into listing nits would then silence a run in which another pass recorded a
