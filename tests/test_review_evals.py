@@ -1134,8 +1134,12 @@ def test_passes_run_is_refused_like_any_unknown_key_at_both_levels(key: str) -> 
 
     Only `_DISCARDED` (`severity`, `verdict`) is dropped; every other key is refused on `PassOutput`
     and on `Finding`, which are `extra="forbid"` so that a model cannot smuggle a field past the
-    grader. `notes` is the control: widening or merging the discard list for *any* new key, not just
-    this one, must fail here.
+    grader. `notes` is the control: a widening aimed at some *other* key must fail here too, not
+    only one aimed at `passes_run`.
+
+    This covers the two keys it names. What closes the hole for a key nobody thought of is
+    `test_the_discard_list_is_exactly_severity_and_verdict` below -- a parametrized test can only
+    ever pin the keys in its own list, and the allow-list is the thing to pin.
     """
     good = finding(SQLI_QUOTE, "SEC-1")
     assert parse_pass_output(json.dumps({"findings": [good]})) is not None
@@ -1150,6 +1154,18 @@ def test_passes_run_is_refused_like_any_unknown_key_at_both_levels(key: str) -> 
         }
     )
     assert parse_pass_output(both) is not None
+
+
+def test_the_discard_list_is_exactly_severity_and_verdict() -> None:
+    """The allow-list itself, pinned by value: a key added to it is silently accepted.
+
+    `_DISCARDED` is the one place where a key gets past `extra="forbid"`, so adding to it widens
+    what a model may send on an object whose whole job is to refuse the unexpected. The refusal
+    tests above cannot catch a key they do not name; this line catches any of them.
+    """
+    from kit.review.schema import _DISCARDED
+
+    assert _DISCARDED == ("severity", "verdict")
 
 
 def test_the_prompt_no_longer_asks_for_passes_run() -> None:
