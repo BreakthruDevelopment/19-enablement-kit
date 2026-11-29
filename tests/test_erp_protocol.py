@@ -16,7 +16,7 @@ import pytest
 from pydantic import JsonValue
 
 from kit.erp.errors import ErpCode, ErpError
-from kit.erp.models import MAX_ARGUMENT_BYTES, normalize_arguments
+from kit.erp.models import MAX_ARGUMENT_BYTES, canonical_arguments, normalize_arguments
 from kit.erp.protocol import (
     MAX_MESSAGE_BYTES,
     PROTOCOL_VERSION,
@@ -46,29 +46,46 @@ def _tool(**overrides: JsonValue) -> dict[str, JsonValue]:
 # --- The caps on what a gateway may send --------------------------------------------------------
 
 
-def test_a_line_over_the_message_cap_is_refused_without_being_parsed() -> None:
-    # Valid JSON, the right id, a well-formed result: the size is the only thing wrong with it,
-    # so raising the cap makes this parse cleanly and the test fail.
-    padded = _response({"pad": "x" * MAX_MESSAGE_BYTES})
-    assert len(padded.encode("utf-8")) > MAX_MESSAGE_BYTES
+def test_a_line_is_accepted_at_a_million_bytes_and_refused_one_byte_over() -> None:
+    # Valid JSON, the right id, a well-formed result: the size is the only thing wrong with the
+    # long one. The numbers are literals on purpose: spelled `MAX_MESSAGE_BYTES`, the refused line
+    # was `cap` bytes of padding plus the envelope, so it stayed refused when the cap rose to
+    # 1,000,001 and when it was lowered, and 1,000,000 -> 999,999 was caught by nothing.
+    # The cap counts the UTF-8 bytes of the line, and the padding is ASCII, so one `x` is one byte.
+    envelope = len(_response({"pad": ""}).encode("utf-8"))
+
+    at_cap_body: dict[str, JsonValue] = {"pad": "x" * (1_000_000 - envelope)}
+    at_cap = _response(at_cap_body)
+    assert len(at_cap.encode("utf-8")) == 1_000_000
+    assert parse_response(at_cap, 1) == at_cap_body
+
+    over = _response({"pad": "x" * (1_000_001 - envelope)})
+    assert len(over.encode("utf-8")) == 1_000_001
     with pytest.raises(ErpError) as caught:
-        parse_response(padded, 1)
+        parse_response(over, 1)
     assert caught.value.code is ErpCode.PROTOCOL
-    # And one byte under the cap is accepted, so the test pins the bound and not merely "large".
-    pad = MAX_MESSAGE_BYTES - len(_response({"pad": ""}).encode("utf-8"))
-    body: dict[str, JsonValue] = {"pad": "x" * pad}
-    under = _response(body)
-    assert len(under.encode("utf-8")) == MAX_MESSAGE_BYTES
-    assert parse_response(under, 1) == body
+
+    assert MAX_MESSAGE_BYTES == 1_000_000
 
 
-def test_arguments_over_the_argument_cap_are_refused() -> None:
-    # Canonical JSON, a plain object, every value a string: only the cap can refuse it.
-    big = {"invoice_id": "I" * (MAX_ARGUMENT_BYTES + 1)}
+def test_arguments_are_accepted_at_64_kibibytes_and_refused_one_byte_over() -> None:
+    # Canonical JSON, a plain object, every value a string: only the cap can refuse the long one.
+    # The cap is on the canonical encoding in UTF-8 bytes; the padding is ASCII, so one `I` is one
+    # byte. Literals, for the reason in the message-cap test above.
+    envelope = len(canonical_arguments({"invoice_id": ""}).encode("utf-8"))
+
+    at_cap = {"invoice_id": "I" * (65_536 - envelope)}
+    assert len(canonical_arguments(at_cap).encode("utf-8")) == 65_536
+    assert normalize_arguments(at_cap)["invoice_id"] == "I" * (65_536 - envelope)
+
+    over = {"invoice_id": "I" * (65_537 - envelope)}
+    assert len(canonical_arguments(over).encode("utf-8")) == 65_537
     with pytest.raises(ErpError) as caught:
-        normalize_arguments(big)
+        normalize_arguments(over)
     assert caught.value.code is ErpCode.BAD_ARGUMENTS
+
     assert normalize_arguments({"invoice_id": "INV-1001"})["invoice_id"] == "INV-1001"
+    assert MAX_ARGUMENT_BYTES == 64 * 1024
 
 
 # --- parse_response -----------------------------------------------------------------------------

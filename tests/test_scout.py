@@ -524,7 +524,7 @@ def test_the_coverage_in_a_brief_is_the_codes_not_the_models() -> None:
         lambda d: d["findings"][0].update(severity="critical"),
         lambda d: d["findings"][0].update(files=[]),
         lambda d: d["findings"][0].pop("evidence_quote"),
-        lambda d: d.update(findings=[d["findings"][0]] * (MAX_FINDINGS + 1)),
+        lambda d: d.update(findings=[d["findings"][0]] * 21),
         lambda d: d["findings"][0].update(title="x" * 121),
     ],
 )
@@ -536,6 +536,24 @@ def test_a_reply_outside_the_schema_is_not_a_brief_and_is_never_trimmed(
     with pytest.raises(ScoutError) as caught:
         scout(SAMPLE, Scripted(brief_reply(data)))
     assert caught.value.reason is ScoutReason.REPLY_NOT_PARSEABLE
+
+
+def test_a_brief_is_accepted_with_20_findings_and_refused_with_21() -> None:
+    """The finding cap at its boundary, spelled with literals.
+
+    The parametrized case above spelled the over-the-cap side `MAX_FINDINGS + 1`, so raising the cap
+    to 21 or 200 moved it, and nothing exercised the accepted side at all (lowering it to 19 or 10
+    also survived). The cap counts findings in the list, which is what `len` counts here.
+    """
+    data = demo_brief()
+    data["findings"] = [data["findings"][0]] * 20
+    brief = parse_brief(json.dumps(data))
+    assert brief is not None and len(brief.findings) == 20
+
+    data["findings"] = [data["findings"][0]] * 21
+    assert parse_brief(json.dumps(data)) is None
+
+    assert MAX_FINDINGS == 20
 
 
 def test_a_fenced_reply_parses_and_prose_does_not() -> None:
@@ -642,6 +660,37 @@ def test_the_input_is_capped_by_construction_and_what_did_not_fit_is_reported(
     )
     # Every fence that opened was closed: the cap never cut one in half.
     assert len(re.findall(r"<[a-z_]+ fence=", user)) == len(re.findall(r"</[a-z_]+ fence=", user))
+
+
+def test_a_prompt_that_cannot_fit_is_filled_to_60000_characters_and_not_past_them(
+    tmp_path: Path,
+) -> None:
+    """The prompt cap, where it is the cap that binds.
+
+    The test above builds a prompt of about 42,000 characters: the evidence block's own bound
+    (`LEADS_CHARS`) ends it before `MAX_PROMPT_CHARS` is reached, so `<= MAX_PROMPT_CHARS` there
+    held for any cap from 42,000 up and `MAX_PROMPT_CHARS` 60,000 -> 600,000 survived. Here the
+    excerpts are what overflows: sixty build files of 3,000+ characters each is ~180,000 characters
+    of excerpt, so the budget is the only thing that decides how many go in.
+
+    Both sides are asserted, with literals. Below 60,000 and above 60,000 - 4,000 (an excerpt is
+    about 3,100 characters and the budget keeps 400 back), so a cap lowered to 30,000 or 50,000
+    fails the lower bound and a cap raised fails the upper one. The unit is `len` of a `str`, which
+    is what the budget counts.
+    """
+    root = tmp_path / "wide-builds"
+    for n in range(60):
+        module = root / f"m{n:02d}"
+        module.mkdir(parents=True)
+        (module / "pom.xml").write_text(f"<project><!-- {n} -->{'x' * 3_500}</project>\n")
+    provider = demo_provider()
+    result = scout(root, provider)
+    request = requests_of(provider)[0]
+    user = request.messages[0].content[0].text  # type: ignore[union-attr]
+    size = len(request.system) + len(user)
+    assert 56_000 < size <= 60_000, size
+    assert result.not_shown > 0, "every excerpt fit, so the cap did not bind"
+    assert MAX_PROMPT_CHARS == 60_000
 
 
 def test_a_provider_error_is_a_failed_run_not_a_brief(caplog: pytest.LogCaptureFixture) -> None:
@@ -986,22 +1035,30 @@ def test_a_file_named_only_past_the_reference_cap_is_not_reported_as_unnamed(
     #
     # The sample cannot trigger it -- no file there names anything like 200 others -- so this root
     # is built to sit one name over the cap.
-    root = tmp_path / "wide"
-    (root / "src").mkdir(parents=True)
-    (root / "build.xml").write_text(
-        '<project name="wide"><property name="src" value="src"/></project>\n', encoding="utf-8"
-    )
-    total = MAX_REFERENCES_PER_FILE + 1
-    for number in range(total):
-        (root / "src" / f"A{number:03d}.java").write_text(
-            f"package wide;\npublic class A{number:03d} {{ }}\n", encoding="utf-8"
+    # 201 and 200 are literals on purpose. Spelled `MAX_REFERENCES_PER_FILE + 1` this fixture moved
+    # with the cap, so 200 -> 199, 201 and 100 (and 2,000 only by luck) left it green, and the
+    # accepted side -- exactly 200 names, all followed -- was not exercised at all.
+    def wide(name: str, names: int) -> Explorer:
+        root = tmp_path / name
+        (root / "src").mkdir(parents=True)
+        (root / "build.xml").write_text(
+            '<project name="wide"><property name="src" value="src"/></project>\n', encoding="utf-8"
         )
+        for number in range(names):
+            (root / "src" / f"A{number:03d}.java").write_text(
+                f"package wide;\npublic class A{number:03d} {{ }}\n", encoding="utf-8"
+            )
+        return _explored(root)
 
-    explorer = _explored(root)
-    capped = f"src/A{total - 1:03d}.java"
+    at_cap = wide("at-cap", 200)
+    assert len(at_cap.served) == 201  # the seed plus all 200 names
+    assert at_cap.unread() == {}, at_cap.unread()
+
+    explorer = wide("one-over", 201)
+    capped = "src/A200.java"
     assert capped not in explorer.served, "the fixture must leave the capped name unread"
     # The seed plus the 200 names it was allowed to follow.
-    assert len(explorer.served) == MAX_REFERENCES_PER_FILE + 1
+    assert len(explorer.served) == 201
 
     assert explorer.unread() == {"not_followed": {"java": 1}}, explorer.unread()
 
@@ -1011,3 +1068,4 @@ def test_a_file_named_only_past_the_reference_cap_is_not_reported_as_unnamed(
         "the capped file is named by build.xml; reporting it as unnamed states a false cause: "
         f"{reason}"
     )
+    assert MAX_REFERENCES_PER_FILE == 200

@@ -141,11 +141,17 @@ def test_a_criterion_body_is_bounded() -> None:
     # `render()` goes into every pass's system prompt, and `criteria/` is deliberately not a
     # foundation path, so a pull request can edit it. Without a cap, four files could put several
     # hundred kilobytes into each of five calls.
-    body = "x" * (MAX_CRITERION_BYTES + 1)
+    #
+    # 2000 and 2001 are literals: spelled `MAX_CRITERION_BYTES`, this test followed the cap, so
+    # 2,000 -> 2,001, 1,999 and 1,000 all survived (only a tenfold rise happened to fail, through
+    # the whole-file cap). The cap counts UTF-8 bytes of the trimmed body and the body is ASCII.
+    body = "x" * 2_001
     with pytest.raises(ReviewError):
         parse_criteria(PassName.SECURITY, f"# T\n\n## SEC-1 | major | Title\n{body}\n")
-    ok = "x" * MAX_CRITERION_BYTES
-    assert parse_criteria(PassName.SECURITY, f"# T\n\n## SEC-1 | major | Title\n{ok}\n").entries
+    ok = "x" * 2_000
+    entries = parse_criteria(PassName.SECURITY, f"# T\n\n## SEC-1 | major | Title\n{ok}\n").entries
+    assert len(entries) == 1 and len(entries[0].text.encode("utf-8")) == 2_000
+    assert MAX_CRITERION_BYTES == 2_000
 
 
 def test_a_criteria_file_is_bounded_before_it_is_parsed() -> None:
@@ -154,12 +160,18 @@ def test_a_criteria_file_is_bounded_before_it_is_parsed() -> None:
         parse_criteria(PassName.SECURITY, f"# T\n\n{entries}")
 
 
-def test_too_many_criteria_in_one_file_are_refused() -> None:
-    entries = "".join(
-        f"## SEC-{i} | minor | Title {i}\nBody.\n\n" for i in range(1, MAX_CRITERIA_ENTRIES + 2)
-    )
+def test_a_criteria_file_is_accepted_with_40_entries_and_refused_with_41() -> None:
+    # Literals, for the reason in `test_a_criterion_body_is_bounded`: with `MAX_CRITERIA_ENTRIES`
+    # the refused file grew with the cap, and the accepted side was never built at all. The cap
+    # counts entries (`## ` headings), not bytes; both files are far under the byte caps.
+    def file_of(count: int) -> str:
+        entries = "".join(f"## SEC-{i} | minor | Title {i}\nBody.\n\n" for i in range(1, count + 1))
+        return f"# T\n\n{entries}"
+
+    assert len(parse_criteria(PassName.SECURITY, file_of(40)).entries) == 40
     with pytest.raises(ReviewError):
-        parse_criteria(PassName.SECURITY, f"# T\n\n{entries}")
+        parse_criteria(PassName.SECURITY, file_of(41))
+    assert MAX_CRITERIA_ENTRIES == 40
 
 
 def test_the_prompt_says_a_criterion_cannot_change_the_reply_or_the_verdict() -> None:

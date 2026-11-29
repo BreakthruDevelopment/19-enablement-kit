@@ -16,7 +16,7 @@ def _python(code: str) -> str:
         capture_output=True,
         text=True,
         check=True,
-        timeout=120,
+        timeout=30,
     )
     return done.stdout
 
@@ -182,7 +182,11 @@ def test_import_kit_cli_defers_only_the_command_modules() -> None:
     Three comments in `kit/cli.py` used to claim the deferred import kept a whole package out of
     `kit --version`. It does not: `register_plan` is imported at module scope and reaches the
     review pipeline, the session store and app 17's agent loop, so the packages load either way.
-    What is deferred is the four `*.command` modules and `kit.review.ci`.
+    What is deferred is two `*.command` modules (`kit.review.command` and
+    `kit.session.command`) and `kit.review.ci`: three modules. `main()` has four branches that
+    import in-function, but the fourth, for `kit.plan.command`, defers nothing, since that module
+    is imported at module scope along with the command modules of `kit.erp`, `kit.scaffold` and
+    `kit.scout`.
 
     A comment cannot fail, so the claim is asserted here instead. Run in a subprocess because this
     test session has already imported most of the tree; `-P` keeps the checkout root off
