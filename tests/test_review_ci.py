@@ -147,7 +147,6 @@ def planted_body(tmp_path: Path, claim: str, quote: str, *, path: str = "README.
                     "criterion_id": "SEC-7",
                 }
             ],
-            "passes_run": ["security"],
         }
     )
     api = FakeApi()
@@ -265,7 +264,6 @@ def test_a_rejected_pass_posts_blocking(tmp_path: Path) -> None:
                     "criterion_id": "SEC-1",
                 }
             ],
-            "passes_run": ["security"],
         }
     )
     api = FakeApi()
@@ -289,7 +287,6 @@ def test_a_criterion_outside_the_passs_file_is_rejected_and_posts_blocking(tmp_p
                     "criterion_id": "COR-1",  # a correctness criterion, filed by the security pass
                 }
             ],
-            "passes_run": ["security"],
         }
     )
     api = FakeApi()
@@ -312,7 +309,6 @@ def test_a_major_finding_posts_blocking_and_a_minor_one_posts_no_verdict(tmp_pat
                         "criterion_id": criterion,
                     }
                 ],
-                "passes_run": ["security"],
             }
         )
         api = FakeApi()

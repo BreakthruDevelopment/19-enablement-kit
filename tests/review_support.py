@@ -58,7 +58,7 @@ def finding(
 
 
 def reply(findings: Sequence[dict[str, Any]] = (), **extra: Any) -> ModelResponse:
-    text = json.dumps({"findings": list(findings), "passes_run": ["x"], **extra})
+    text = json.dumps({"findings": list(findings), **extra})
     return ModelResponse.of(text, usage=Usage(10, 5))
 
 

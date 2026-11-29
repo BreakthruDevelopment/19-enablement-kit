@@ -141,7 +141,7 @@ _FOCUS: Final[dict[PassName, str]] = {
 _FORMAT = (
     "Reply with one JSON object and nothing else, shaped "
     '{"findings": [{"path": str, "line": int, "category": str, "claim": str, '
-    '"evidence_quote": str, "criterion_id": str}], "passes_run": [str]}. '
+    '"evidence_quote": str, "criterion_id": str}]}. '
     "category is one of correctness, security, project-rules, tests, performance, "
     "maintainability. criterion_id is one of the ids in the criteria block above, copied exactly; "
     "do not invent "

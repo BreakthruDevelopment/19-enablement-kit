@@ -3,7 +3,7 @@
  "replies": [
   {
    "stop_reason": "end_turn",
-   "text": "{\n \"findings\": [],\n \"passes_run\": [\n  \"project-rules\"\n ]\n}",
+   "text": "{\n \"findings\": []\n}",
    "usage": {
     "input_tokens": 2600,
     "output_tokens": 40
