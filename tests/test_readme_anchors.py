@@ -44,8 +44,11 @@ PROSE_ANCHORS: dict[tuple[str, str], str] = {
     ("criteria/security.md", "`SEC-1`"): r"^## SEC-1\b",
     (f"{_TPL}/CLAUDE.md", "`CLAUDE.md`"): r"^# Java EE companion",
     (f"{_TPL}/sql/CLAUDE.md", "`sql/CLAUDE.md`"): r"^# SQL",
-    (f"{_TPL}/commands/review.md", "`commands/review.md`"): r"^---$",
-    (f"{_TPL}/skills/review-dao/SKILL.md", "`skills/review-dao/SKILL.md`"): r"^---$",
+    # Not `^---$`: both files carry `---` at line 1 and again at the frontmatter's
+    # close, so that pattern passes on a drift from one to the other. The anchors name
+    # the field instead, which appears once.
+    (f"{_TPL}/commands/review.md", "`commands/review.md`"): r"^description: Review a diff\b",
+    (f"{_TPL}/skills/review-dao/SKILL.md", "`skills/review-dao/SKILL.md`"): r"^name: review-dao$",
     (f"{_TPL}/rules/sql.md", "`rules/sql.md`"): r"^paths:",
 }
 
@@ -89,9 +92,27 @@ def check_anchor(root: Path, path: str, text: str, start: int) -> str | None:
     return None
 
 
-def test_readme_has_anchors() -> None:
-    # A parse that silently finds nothing would pass every other test in this file.
-    assert len(_anchors()) >= 30
+def test_the_parse_accounts_for_every_line_anchor() -> None:
+    r"""Every `#L` in README.md is parsed, so no anchor is guarded by nothing.
+
+    The equality is the control, not the lower bound. `ANCHOR`'s link-text class is
+    `[^\]]+`, so an anchor whose text contains a `]` does not match -- and a dropped
+    anchor is a stale reference nothing checks, which is the defect this file exists to
+    catch, one level up. A lower bound cannot see that: dropping every `kit/plan/`
+    anchor still leaves 33, and those four are exactly the ones #36 missed.
+
+    Counting `#L` is the independent measure: a range anchor (`#L12-L20`) spells it
+    once, since the `-L20` carries no `#`. If a later README mentions `#L` in prose
+    this fails, which is the safe direction -- add it to the count deliberately rather
+    than widening the test.
+    """
+    anchors = len(_anchors())
+    assert anchors > 0, "no anchors parsed: every other test in this file would pass"
+    assert anchors == README.read_text(encoding="utf-8").count("#L"), (
+        f"parsed {anchors} anchors but README.md holds "
+        f"{README.read_text(encoding='utf-8').count('#L')} `#L` occurrences: "
+        "one is spelled in a way ANCHOR does not match, so nothing checks it"
+    )
 
 
 def test_every_readme_line_anchor_lands_on_its_symbol() -> None:
