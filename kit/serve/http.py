@@ -172,12 +172,56 @@ class HealthHandler(BaseHTTPRequestHandler):
         token = command.lower() if isinstance(command, str) else METHOD_OTHER
         return token if token in _METHOD_TOKENS else METHOD_OTHER
 
+    def _request_path(self) -> str:
+        """The request target's path, or `""` -- which classifies as unknown.
+
+        `urlsplit` raises `ValueError` on a target like `http://[zz]/healthz`: an invalid
+        IPv6 literal in the authority. Unhandled, that left the handler raising, so the
+        client got a dropped connection instead of a 404 and `handle_error` logged an
+        `aborted` line for a request that was merely malformed.
+        """
+        raw = getattr(self, "path", None)
+        if not isinstance(raw, str):
+            return ""
+        try:
+            return urlsplit(raw).path
+        except ValueError:
+            return ""
+
     def _route_token(self) -> str:
-        path = getattr(self, "path", None)
-        return classify(urlsplit(path).path) if isinstance(path, str) else ROUTE_UNKNOWN
+        return classify(self._request_path())
+
+    def _declared_a_body(self) -> bool:
+        """Whether the request said it carried a body, which nothing here ever reads.
+
+        Nothing should: the two routes are GETs. But an unread body stays in the socket and
+        the next request on a keep-alive connection starts parsing in the middle of it, so
+        `POST /healthz` with four bytes made the *following* `GET /healthz` answer 405, and
+        a chunked body made it answer nothing at all. Any declared body therefore closes the
+        connection. A `Content-Length` that does not parse counts as a body: it is the
+        unparseable ones that most need the connection gone.
+        """
+        headers = getattr(self, "headers", None)
+        if headers is None:
+            return False
+        if (headers.get("Transfer-Encoding") or "").strip():
+            return True
+        raw = headers.get("Content-Length")
+        if raw is None:
+            return False
+        try:
+            return int(raw.strip()) > 0
+        except ValueError:
+            return True
 
     def _respond(self, status: HTTPStatus, body: dict[str, object], *, with_body: bool) -> None:
         payload = json.dumps(body, separators=(",", ":"), sort_keys=True).encode()
+        # Close on anything that is not a plain success, and on any request that declared a
+        # body. The stdlib's `send_error` sent `Connection: close`, and overriding it dropped
+        # that header -- which was doing two jobs, because `send_header` turns it into
+        # `close_connection = True`. Without it a 1 MB request line drew sixteen 414s down
+        # one connection where the stdlib sends one and hangs up.
+        close = status >= HTTPStatus.BAD_REQUEST or self._declared_a_body()
         self.send_response(status.value)
         self.send_header("Content-Type", "application/json")
         if status is HTTPStatus.METHOD_NOT_ALLOWED:
@@ -185,8 +229,16 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if close:
+            self.send_header("Connection", "close")
+            # `send_header` already sets this from the value above; stated anyway, so the
+            # behaviour does not rest on that side effect going unnoticed by a later edit.
+            self.close_connection = True
         self.end_headers()
-        if with_body:
+        # A HEAD response carries headers and no body, whatever the status. The stdlib
+        # guards its own error bodies with the same check; `do_HEAD` passes `with_body=False`
+        # already, but `send_error` and `_refuse_method` can both run during a HEAD.
+        if with_body and getattr(self, "command", None) != "HEAD":
             self.wfile.write(payload)
 
     def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
@@ -211,8 +263,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         log_line(route=self._route_token(), method=self._method_token(), status=status.value)
 
     def _handle(self, *, with_body: bool) -> None:
-        path = urlsplit(self.path).path
-        route = classify(path)
+        route = classify(self._request_path())
         if route == ROUTE_HEALTH:
             status = HTTPStatus.OK if self.snapshot.ok else HTTPStatus.SERVICE_UNAVAILABLE
             body: dict[str, object] = self.snapshot.body()

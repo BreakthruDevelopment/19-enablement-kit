@@ -9,6 +9,7 @@ absent from both the body and the log, which is the property the handler exists 
 
 from __future__ import annotations
 
+import contextlib
 import json
 import socket
 import struct
@@ -755,3 +756,158 @@ def test_a_silent_connection_is_closed_rather_than_held(
         server.shutdown()
         server.server_close()
         thread.join(timeout=10)
+
+
+# --- keep-alive: an unread body must not desync the next request ----------------------------
+#
+# Every case here was measured failing on the previous head, where overriding `send_error`
+# dropped the stdlib's `Connection: close`.
+
+
+def _exchange_two(port: int, first: bytes, second: bytes) -> list[bytes]:
+    """Send two requests down one connection and return the raw responses, split on status.
+
+    If the server closed after the first -- which is the point of these tests -- the second
+    send either fails or is ignored, and only one response comes back.
+    """
+    received = b""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+        raw.settimeout(10)
+        raw.sendall(first)
+        time.sleep(0.3)
+        # The server may already have closed, which is what several of these assert.
+        with contextlib.suppress(OSError):
+            raw.sendall(second)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                chunk = raw.recv(8192)
+            except TimeoutError:
+                break
+            if not chunk:
+                break
+            received += chunk
+    return [b"HTTP/1.1" + part for part in received.split(b"HTTP/1.1") if part]
+
+
+def test_a_post_with_a_body_does_not_desync_the_next_request(
+    served: tuple[int, HealthSnapshot],
+) -> None:
+    """Measured before the fix: the following GET /healthz answered 405, not 200.
+
+    The four unread bytes stayed in the socket and `XXXX` + `GET` parsed as one method.
+    """
+    port, _ = served
+    responses = _exchange_two(
+        port,
+        b"POST /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nXXXX",
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    assert len(responses) == 1, f"the connection should have closed, got {len(responses)}"
+    assert b"405" in responses[0].split(b"\r\n")[0]
+    assert b"close" in responses[0].lower()
+
+
+def test_a_chunked_body_does_not_leave_the_next_request_unanswered(
+    served: tuple[int, HealthSnapshot],
+) -> None:
+    """Measured before the fix: the second request got no response at all."""
+    port, _ = served
+    responses = _exchange_two(
+        port,
+        b"PUT /healthz HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"4\r\nXXXX\r\n0\r\n\r\n",
+        b"GET /api/health HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    assert len(responses) == 1
+    assert b"405" in responses[0].split(b"\r\n")[0]
+
+
+def test_a_get_that_declares_a_body_also_closes(served: tuple[int, HealthSnapshot]) -> None:
+    """A body on a GET is unusual, not impossible, and desyncs exactly the same way."""
+    port, _ = served
+    responses = _exchange_two(
+        port,
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nXXXX",
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    assert len(responses) == 1
+    assert b"200" in responses[0].split(b"\r\n")[0]
+    assert b'"status":"ok"' in responses[0]
+
+
+def test_a_bodyless_keep_alive_connection_is_still_reused(
+    served: tuple[int, HealthSnapshot],
+) -> None:
+    """The fix must not close every connection: the deploy's curl reuses one."""
+    port, _ = served
+    responses = _exchange_two(
+        port,
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
+        b"GET /api/health HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    assert len(responses) == 2, "two bodyless GETs should share one connection"
+    for response in responses:
+        assert b"200" in response.split(b"\r\n")[0]
+        assert b'"status":"ok"' in response
+
+
+def test_an_error_closes_instead_of_answering_again_and_again(
+    served: tuple[int, HealthSnapshot],
+) -> None:
+    """Measured before the fix: a 1 MB request line drew sixteen 414s down one connection.
+
+    The stdlib sends one and hangs up. Unbounded responses per connection is a log and
+    bandwidth amplifier, however small each one is.
+    """
+    port, _ = served
+    responses = _exchange_two(
+        port,
+        b"GET /" + b"a" * 1_000_000 + b" HTTP/1.1\r\nHost: x\r\n\r\n",
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    assert len(responses) == 1, f"expected one 414 and a close, got {len(responses)}"
+    assert b"414" in responses[0].split(b"\r\n")[0]
+
+
+def test_a_head_refusal_carries_no_body(served: tuple[int, HealthSnapshot]) -> None:
+    """A 431 to a HEAD came back with `Content-Length: 28` and 28 bytes of body."""
+    port, _ = served
+    request = b"HEAD /healthz HTTP/1.1\r\nHost: x\r\n"
+    request += b"".join(f"X-Pad-{n}: v\r\n".encode() for n in range(150))
+    request += b"\r\n"
+    received = b""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+        raw.settimeout(10)
+        raw.sendall(request)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                chunk = raw.recv(8192)
+            except TimeoutError:
+                break
+            if not chunk:
+                break
+            received += chunk
+    head, separator, body = received.partition(b"\r\n\r\n")
+    assert separator, f"no header/body boundary in {received!r}"
+    assert b"431" in head.split(b"\r\n")[0]
+    assert body == b"", f"a HEAD response must carry no body, got {body!r}"
+
+
+def test_a_target_urlsplit_refuses_is_a_404_not_a_dropped_connection(
+    served: tuple[int, HealthSnapshot], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`urlsplit` raises ValueError on an invalid IPv6 literal in the authority."""
+    port, _ = served
+    received = _raw_exchange(
+        port, b"GET http://[zz" + JUNK.encode() + b"]/healthz HTTP/1.1\r\nHost: x\r\n\r\n"
+    )
+    assert b"404" in received.split(b"\r\n")[0]
+    assert b'{"error":"not_found"}' in received
+    assert JUNK.encode() not in received
+    captured = _await_log(capsys, 1)
+    assert JUNK not in captured.text
+    # An `aborted` line here would mean the handler raised rather than answered.
+    assert json.loads(captured.lines[0])["event"] == EVENT_REQUEST
+    assert json.loads(captured.lines[0])["status"] == 404
