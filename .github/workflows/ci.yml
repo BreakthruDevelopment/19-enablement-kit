@@ -73,3 +73,35 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Run the CLI in the image
         run: docker run --rm kit:ci --version | grep -q "^kit 0.1.0$"
+      # The adapter is what makes this image runnable as a package_type="Image" Lambda. It is
+      # checked in the build for architecture; this checks it survived the stage and is executable
+      # under the unprivileged user the image runs as.
+      - name: The Lambda adapter is present and executable
+        run: docker run --rm --entrypoint sh kit:ci -c 'test -x /opt/extensions/lambda-adapter'
+      # `docker run` with NO arguments, so this exercises CMD. The point is that the default
+      # command serves: `--version` printed a line and exited, which failed Lambda init on every
+      # invoke, and the Dockerfile text tests above cannot tell the difference.
+      - name: The default command serves, and both health paths answer
+        run: |
+          id=$(docker run --rm -d -p 3000:3000 kit:ci)
+          trap 'docker logs "$id" || true; docker rm -f "$id" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 40); do
+            if curl -fsS -o /dev/null "http://127.0.0.1:3000/healthz"; then break; fi
+            sleep 0.5
+          done
+          curl -fsS "http://127.0.0.1:3000/healthz" | tee health.out
+          grep -q '"status":"ok"' health.out
+          curl -fsS "http://127.0.0.1:3000/api/health" | grep -q '"status":"ok"'
+          code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:3000/no-such-path")
+          test "$code" = 404
+      # No PORT is set on the deployed function -- the stack sets AWS_LWA_PORT and relies on the
+      # image's own PORT -- so a PORT the server ignored would be invisible until a deploy moved it.
+      - name: PORT is honoured over the default
+        run: |
+          id=$(docker run --rm -d -e PORT=9123 -p 9123:9123 kit:ci)
+          trap 'docker logs "$id" || true; docker rm -f "$id" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 40); do
+            if curl -fsS -o /dev/null "http://127.0.0.1:9123/api/health"; then break; fi
+            sleep 0.5
+          done
+          curl -fsS "http://127.0.0.1:9123/api/health" | grep -q '"status":"ok"'

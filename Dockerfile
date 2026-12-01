@@ -36,7 +36,9 @@ RUN set -eu; \
 RUN useradd --system --uid 10001 app
 USER app
 EXPOSE 3000
-# Absolute: /opt/venv/bin is not on Lambda's default PATH. CMD stays --version until the HTTP surface
-# (slice 19.11) provides a serving command; this image cannot serve yet.
+# Absolute: /opt/venv/bin is not on Lambda's default PATH. The default command serves, because a
+# package_type="Image" Lambda behind the adapter needs an HTTP server to proxy to -- `--version`
+# printed a line and exited, and the function failed init on every invoke. `serve` reads PORT, set
+# above to the port EXPOSE names and the one AWS_LWA_PORT gives the adapter.
 ENTRYPOINT ["/opt/venv/bin/kit"]
-CMD ["--version"]
+CMD ["serve"]

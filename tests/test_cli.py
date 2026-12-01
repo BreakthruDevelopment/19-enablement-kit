@@ -206,6 +206,10 @@ def test_import_kit_cli_defers_only_the_command_modules() -> None:
         "kit.review.command",
         "kit.review.ci",
         "kit.session.command",
+        # `kit.serve.command` IS imported at module scope (it registers the parser), but the
+        # server and the snapshot are not: `kit --version` must not pay for `http.server`.
+        "kit.serve.http",
+        "kit.serve.health",
     ):
         assert deferred not in loaded, f"{deferred} is no longer deferred"
 
@@ -215,6 +219,7 @@ def test_import_kit_cli_defers_only_the_command_modules() -> None:
         "kit.review.pipeline",
         "kit.review.inputs",
         "kit.session.store",
+        "kit.serve.command",
         "agent_container.core.loop",
     ):
         assert eager in loaded, f"{eager} is no longer loaded by `import kit.cli`"
