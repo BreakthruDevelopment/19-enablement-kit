@@ -16,6 +16,13 @@ Exit codes:
 `EXPOSE` matches. `--port` beats `PORT` beats the default, so a local run can move off 3000
 without editing the environment. A refusal names neither the value nor the variable's
 contents: the environment is input like any other.
+
+**Everything this command writes to stderr is a JSON line.** Not a style choice: unlike
+every other command here, `serve` runs as the deployed container's main process, so its
+stderr is the log stream, and a prose line in it is a line nothing downstream can parse.
+Lifecycle events go through `lifecycle_line`, requests through `log_line`; neither carries
+a refused value, a path or an exception. Whoever is at a terminal has `--help` and the exit
+code.
 """
 
 from __future__ import annotations
@@ -23,7 +30,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import re
-import sys
 from collections.abc import Mapping
 from typing import Final
 
@@ -106,27 +112,33 @@ def run_serve_command(args: argparse.Namespace, environment: Mapping[str, str]) 
     # Imported here so `kit --version` and every other command keep paying nothing for the
     # server: `tests/test_cli.py` pins that `kit.serve.http` is not loaded by `kit.cli`.
     from kit.serve.health import take_snapshot
-    from kit.serve.http import build_server, serve_forever
+    from kit.serve.http import (
+        EVENT_BAD_PORT,
+        EVENT_BIND_FAILED,
+        EVENT_LISTENING,
+        build_server,
+        lifecycle_line,
+        serve_forever,
+    )
 
     try:
         port = resolve_port(args.port, environment)
     except PortError:
-        print(
-            f"serve: the port must be a whole number between {MIN_PORT} and {MAX_PORT}"
-            f" (--port, or ${PORT_VARIABLE})",
-            file=sys.stderr,
-        )
+        # No prose and no value: this process's stderr is the deployed log stream, and the
+        # refused port is the one thing a line about it must not carry. `--help` carries the
+        # explanation for whoever is at a terminal.
+        lifecycle_line(event=EVENT_BAD_PORT)
         return 2
 
     snapshot = take_snapshot()
     try:
         server = build_server(args.host, port, snapshot)
     except OSError:
-        # The address, not the message: a resolver error can quote the host it was given.
-        print(f"serve: could not bind port {port}", file=sys.stderr)
+        # The port, not the message: a resolver error can quote the host it was given.
+        lifecycle_line(event=EVENT_BIND_FAILED, port=port)
         return 2
 
-    print(f"serve: listening on port {port}", file=sys.stderr)
+    lifecycle_line(event=EVENT_LISTENING, port=port)
     with contextlib.suppress(KeyboardInterrupt):
         serve_forever(server)
     return 0

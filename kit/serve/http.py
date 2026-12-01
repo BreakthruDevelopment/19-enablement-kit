@@ -44,16 +44,22 @@ from kit.serve.health import HealthSnapshot
 
 __all__ = [
     "EVENT_ABORTED",
+    "EVENT_BAD_PORT",
+    "EVENT_BIND_FAILED",
+    "EVENT_LISTENING",
     "EVENT_REQUEST",
     "HEALTH_PATHS",
+    "LIFECYCLE_FIELDS",
     "LOG_FIELDS",
     "METHOD_OTHER",
+    "NO_PORT",
     "ROUTE_HEALTH",
     "ROUTE_UNKNOWN",
     "HealthHandler",
     "HealthServer",
     "build_server",
     "classify",
+    "lifecycle_line",
     "log_line",
     "serve_forever",
 ]
@@ -82,6 +88,24 @@ EVENT_REQUEST: Final = "request"
 # traceback: that it happened is the whole of what is useful, and the rest is the client's.
 EVENT_ABORTED: Final = "aborted"
 _EVENTS: Final = frozenset({EVENT_REQUEST, EVENT_ABORTED})
+
+# The server's own lifecycle, which is not a request and does not fit the fields above: a
+# port is not a status code and stuffing one into that key would be a lie in the logs. So a
+# second fixed-field shape, identified by its own `event`, rather than a widened first one.
+# `AGENTS.md` asks for "JSON lines with fixed fields" -- per line, which both shapes are --
+# and for `serve` specifically that is not a style preference: this process's stderr IS the
+# deployed log stream, so a prose line in it is a line nothing downstream can parse. The
+# other commands print prose to stderr because a person is reading it; this one does not.
+LIFECYCLE_FIELDS: Final = ("event", "port")
+
+EVENT_LISTENING: Final = "listening"
+EVENT_BIND_FAILED: Final = "bind_failed"
+EVENT_BAD_PORT: Final = "bad_port"
+_LIFECYCLE_EVENTS: Final = frozenset({EVENT_LISTENING, EVENT_BIND_FAILED, EVENT_BAD_PORT})
+
+# `0` means "no port to name", which is what `bad_port` reports: the value that was refused
+# is the one thing a line about it must not carry.
+NO_PORT: Final = 0
 
 # What `Server:` says. Named for what it is, not `_TOKEN`: the stdlib default names the Python
 # version, which is free reconnaissance.
@@ -128,6 +152,24 @@ def log_line(
             "route": route if route in (ROUTE_HEALTH, ROUTE_UNKNOWN) else ROUTE_UNKNOWN,
             "method": method if method in _METHOD_TOKENS else METHOD_OTHER,
             "status": status if 100 <= status <= 599 else 0,
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    print(line, file=stream if stream is not None else sys.stderr, flush=True)
+    return line
+
+
+def lifecycle_line(*, event: str, port: int = NO_PORT, stream: TextIO | None = None) -> str:
+    """Write one JSON object over `LIFECYCLE_FIELDS`, and return what was written.
+
+    Narrowed the same way as `log_line`: an event outside the closed set, or a port outside
+    the range a port can take, is replaced rather than written.
+    """
+    line = json.dumps(
+        {
+            "event": event if event in _LIFECYCLE_EVENTS else EVENT_BIND_FAILED,
+            "port": port if 0 <= port <= 65535 else NO_PORT,
         },
         separators=(",", ":"),
         sort_keys=True,

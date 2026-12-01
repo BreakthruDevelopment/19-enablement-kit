@@ -43,15 +43,21 @@ from kit.serve.health import (
 )
 from kit.serve.http import (
     EVENT_ABORTED,
+    EVENT_BAD_PORT,
+    EVENT_BIND_FAILED,
+    EVENT_LISTENING,
     EVENT_REQUEST,
     HEALTH_PATHS,
+    LIFECYCLE_FIELDS,
     LOG_FIELDS,
     METHOD_OTHER,
+    NO_PORT,
     ROUTE_HEALTH,
     ROUTE_UNKNOWN,
     HealthHandler,
     build_server,
     classify,
+    lifecycle_line,
     log_line,
 )
 
@@ -612,7 +618,7 @@ def test_an_unusable_port_flag_is_refused(flag: int) -> None:
         resolve_port(flag, {})
 
 
-def test_a_refusal_names_neither_the_value_nor_an_exception(
+def test_a_refusal_is_one_json_line_naming_neither_the_value_nor_an_exception(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(PORT_VARIABLE, f"not-a-port-{JUNK}")
@@ -620,7 +626,10 @@ def test_a_refusal_names_neither_the_value_nor_an_exception(
     captured = capsys.readouterr()
     assert JUNK not in captured.err
     assert JUNK not in captured.out
-    assert "between 1 and 65535" in captured.err
+    assert captured.out == ""
+    lines = captured.err.splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0]) == {"event": EVENT_BAD_PORT, "port": NO_PORT}
 
 
 def test_the_default_host_binds_every_interface() -> None:
@@ -703,7 +712,9 @@ def test_a_port_already_in_use_exits_two_without_naming_the_error(
         port = int(taken.getsockname()[1])
         assert main(["serve", "--host", "127.0.0.1", "--port", str(port)]) == 2
         error = capsys.readouterr().err
-    assert f"could not bind port {port}" in error
+    lines = error.splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0]) == {"event": EVENT_BIND_FAILED, "port": port}
     # The resolver's or OS's own message can quote what it was handed; ours does not.
     assert "Errno" not in error
     assert "Traceback" not in error
@@ -978,3 +989,96 @@ def test_a_target_urlsplit_refuses_is_a_404_not_a_dropped_connection(
     # An `aborted` line here would mean the handler raised rather than answered.
     assert json.loads(captured.lines[0])["event"] == EVENT_REQUEST
     assert json.loads(captured.lines[0])["status"] == 404
+
+
+# --- the lifecycle lines are JSON too, because stderr is the deployed log stream ------------
+
+
+@pytest.mark.parametrize(
+    ("event", "port", "expected"),
+    [
+        (EVENT_LISTENING, 3000, (EVENT_LISTENING, 3000)),
+        (EVENT_BIND_FAILED, 9123, (EVENT_BIND_FAILED, 9123)),
+        (EVENT_BAD_PORT, NO_PORT, (EVENT_BAD_PORT, NO_PORT)),
+        # Narrowed, as in `log_line`: an event or a port outside its set is replaced.
+        ("forged", 3000, (EVENT_BIND_FAILED, 3000)),
+        ('x", "injected": "y', 3000, (EVENT_BIND_FAILED, 3000)),
+        (EVENT_LISTENING, -1, (EVENT_LISTENING, NO_PORT)),
+        (EVENT_LISTENING, 70000, (EVENT_LISTENING, NO_PORT)),
+    ],
+)
+def test_lifecycle_line_narrows_what_it_writes(
+    event: str, port: int, expected: tuple[str, int], capsys: pytest.CaptureFixture[str]
+) -> None:
+    written = json.loads(lifecycle_line(event=event, port=port))
+    assert (written["event"], written["port"]) == expected
+    assert set(written) == set(LIFECYCLE_FIELDS)
+    assert "injected" not in capsys.readouterr().err
+
+
+def test_the_lifecycle_fields_are_pinned_by_literal() -> None:
+    assert LIFECYCLE_FIELDS == ("event", "port")
+    assert NO_PORT == 0
+
+
+def test_every_line_serve_writes_to_stderr_is_json(
+    served: tuple[int, HealthSnapshot], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The property Codex's finding asked for, asserted rather than described.
+
+    `AGENTS.md` asks for JSON lines with fixed fields, and for this command that is load
+    bearing: it is the container's main process, so stderr is what reaches CloudWatch. A
+    prose line here is a line nothing downstream can parse.
+    """
+    port, _ = served
+    _get(port, "/healthz")
+    _get(port, f"/{JUNK}")
+    captured = _await_log(capsys, 2)
+    assert captured.text.strip(), "nothing was written, so this would pass for free"
+    for line in captured.text.splitlines():
+        if not line.strip():
+            continue
+        parsed = json.loads(line)  # raises on a prose line, which is the assertion
+        assert set(parsed) in (set(LOG_FIELDS), set(LIFECYCLE_FIELDS))
+
+
+def test_a_started_server_logs_one_listening_line_and_no_prose() -> None:
+    """End to end through `main`, in a process of its own: startup is the prose-iest path."""
+    port = _free_port()
+    process = subprocess.Popen(  # noqa: S603 -- fixed argv, no shell
+        [
+            sys.executable,
+            "-P",
+            "-c",
+            "import sys; from kit.cli import main; sys.exit(main(sys.argv[1:]))",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise AssertionError(f"serve exited with {process.returncode}")
+            try:
+                if _get(port, "/healthz")[0] == 200:
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise AssertionError("serve never answered")
+    finally:
+        process.terminate()
+        stdout, stderr = process.communicate(timeout=30)
+    assert stdout == b"", f"serve wrote to stdout: {stdout!r}"
+    lines = [line for line in stderr.decode().splitlines() if line.strip()]
+    assert lines, "no lifecycle line was written, so the rest would pass for free"
+    assert json.loads(lines[0]) == {"event": EVENT_LISTENING, "port": port}
+    for line in lines:
+        parsed = json.loads(line)
+        assert set(parsed) in (set(LOG_FIELDS), set(LIFECYCLE_FIELDS))
