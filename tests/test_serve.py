@@ -836,6 +836,54 @@ def test_a_get_that_declares_a_body_also_closes(served: tuple[int, HealthSnapsho
     assert b'"status":"ok"' in responses[0]
 
 
+def test_a_chunked_get_closes_even_though_it_answers_200(
+    served: tuple[int, HealthSnapshot],
+) -> None:
+    """The `Transfer-Encoding` branch, on a request whose status is not itself a reason to
+    close. Mutation-testing found it uncovered: the chunked case above uses `PUT`, which is
+    a 405, so the at-or-above-400 rule closed the connection and the body check was never
+    what mattered. A chunked GET to a health path is answered 200 and still must close."""
+    port, _ = served
+    responses = _exchange_two(
+        port,
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"4\r\nXXXX\r\n0\r\n\r\n",
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    assert len(responses) == 1, f"a chunked GET must close, got {len(responses)} responses"
+    assert b"200" in responses[0].split(b"\r\n")[0]
+
+
+def test_a_content_length_that_does_not_parse_closes(
+    served: tuple[int, HealthSnapshot],
+) -> None:
+    """Likewise the `ValueError` branch, and likewise on a 200.
+
+    The stdlib does not parse `Content-Length` on a GET, so this reaches the health route
+    and answers 200 with four bytes still in the socket. Treating an unparseable length as
+    "no body" would desync the next request exactly as a parseable one did.
+    """
+    port, _ = served
+    responses = _exchange_two(
+        port,
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\nXXXX",
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    assert len(responses) == 1, f"an unparseable length must close, got {len(responses)}"
+    assert b"200" in responses[0].split(b"\r\n")[0]
+
+
+def test_a_zero_content_length_is_not_a_body(served: tuple[int, HealthSnapshot]) -> None:
+    """The boundary: `Content-Length: 0` declares no body, so the connection is reused."""
+    port, _ = served
+    responses = _exchange_two(
+        port,
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+        b"GET /api/health HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    assert len(responses) == 2, "a zero-length body should not close the connection"
+
+
 def test_a_bodyless_keep_alive_connection_is_still_reused(
     served: tuple[int, HealthSnapshot],
 ) -> None:
