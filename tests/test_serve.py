@@ -10,9 +10,16 @@ absent from both the body and the log, which is the property the handler exists 
 from __future__ import annotations
 
 import json
+import socket
+import struct
+import subprocess
+import sys
 import threading
+import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 
@@ -34,14 +41,52 @@ from kit.serve.health import (
     take_snapshot,
 )
 from kit.serve.http import (
+    EVENT_ABORTED,
+    EVENT_REQUEST,
     HEALTH_PATHS,
     LOG_FIELDS,
+    METHOD_OTHER,
     ROUTE_HEALTH,
     ROUTE_UNKNOWN,
+    HealthHandler,
     build_server,
     classify,
     log_line,
 )
+
+
+@dataclass
+class Captured:
+    """Everything read from stderr so far, and the JSON lines among it."""
+
+    text: str
+    lines: list[str]
+
+
+def _await_log(capsys: pytest.CaptureFixture[str], count: int, timeout: float = 15.0) -> Captured:
+    """Read stderr until `count` JSON lines have arrived, or fail.
+
+    The handler writes its log line after flushing the response, so a test that reads
+    `capsys` straight after `curl` returns can beat the server thread to it. That made
+    `test_a_log_line_carries_only_the_closed_key_set` fail about one run in ten, and -- the
+    worse half -- it let the absence assertions in the crafted-request test pass against an
+    empty stderr. Waiting for the expected count fixes both: a line that never arrives is
+    an `AssertionError` here rather than a silent pass there. `readouterr` consumes what it
+    returns, so the text is accumulated rather than re-read.
+    """
+    text = ""
+    lines: list[str] = []
+    deadline = time.monotonic() + timeout
+    while True:
+        chunk = capsys.readouterr().err
+        text += chunk
+        lines.extend(line for line in chunk.splitlines() if line.startswith("{"))
+        if len(lines) >= count:
+            return Captured(text=text, lines=lines)
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"expected {count} log lines within {timeout}s, saw {lines}")
+        time.sleep(0.02)
+
 
 # --- the snapshot --------------------------------------------------------------------------
 
@@ -280,17 +325,23 @@ def test_a_log_line_carries_only_the_closed_key_set(
     port, _ = served
     _get(port, f"/{JUNK}")
     _get(port, "/healthz")
-    lines = [line for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
-    assert len(lines) == 2, f"expected one line per request, got {lines}"
-    for line in lines:
+    captured = _await_log(capsys, 2)
+    assert len(captured.lines) == 2, f"expected one line per request, got {captured.lines}"
+    for line in captured.lines:
         assert JUNK not in line
         parsed = json.loads(line)
         assert set(parsed) == set(LOG_FIELDS)
-        assert parsed["event"] == "request"
+        assert parsed["event"] == EVENT_REQUEST
         assert parsed["route"] in (ROUTE_HEALTH, ROUTE_UNKNOWN)
         assert parsed["method"] == "get"
-    assert [json.loads(line)["route"] for line in lines] == [ROUTE_UNKNOWN, ROUTE_HEALTH]
-    assert [json.loads(line)["status"] for line in lines] == [404, 200]
+    routes = [json.loads(line)["route"] for line in captured.lines]
+    assert routes == [ROUTE_UNKNOWN, ROUTE_HEALTH]
+    assert [json.loads(line)["status"] for line in captured.lines] == [404, 200]
+
+
+def test_the_log_fields_are_pinned_by_literal() -> None:
+    """Set equality against the constant would miss a key added to both it and the line."""
+    assert LOG_FIELDS == ("event", "route", "method", "status")
 
 
 def test_a_crafted_request_line_reaches_neither_the_response_nor_the_log(
@@ -301,10 +352,178 @@ def test_a_crafted_request_line_reaches_neither_the_response_nor_the_log(
     status, body, _ = _get(port, f'/{JUNK}"%0a{{"event":"forged"}}')
     assert status == 404
     assert JUNK.encode() not in body
+    # Waits for the line first: against an empty stderr these two would pass for free.
+    captured = _await_log(capsys, 1)
+    assert JUNK not in captured.text
+    assert "forged" not in captured.text
+    assert json.loads(captured.lines[0])["route"] == ROUTE_UNKNOWN
+
+
+def test_an_unknown_method_is_405_and_is_not_reflected(
+    served: tuple[int, HealthSnapshot], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The stdlib answers `501 Unsupported method ('<what was sent>')` with an HTML body.
+
+    So this is not only the `Allow` header's promise being kept for a method with no
+    `do_*`: it is the request not coming back. The method name is attacker-chosen.
+    """
+    port, _ = served
+    connection = HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.request(f"FROB{JUNK}", "/healthz")
+        response = connection.getresponse()
+        payload = response.read()
+        assert response.status == 405
+        assert response.getheader("Allow") == "GET, HEAD"
+        assert response.getheader("Content-Type") == "application/json"
+        assert response.getheader("Cache-Control") == "no-store"
+        assert json.loads(payload) == {"error": "method_not_allowed"}
+        assert JUNK not in response.reason
+        assert JUNK.encode() not in payload
+    finally:
+        connection.close()
+    captured = _await_log(capsys, 1)
+    assert JUNK not in captured.text
+    assert json.loads(captured.lines[0])["method"] == METHOD_OTHER
+
+
+def test_trace_is_refused_like_every_other_unimplemented_method(
+    served: tuple[int, HealthSnapshot],
+) -> None:
+    port, _ = served
+    connection = HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.request("TRACE", "/healthz")
+        response = connection.getresponse()
+        assert response.status == 405
+        assert json.loads(response.read()) == {"error": "method_not_allowed"}
+    finally:
+        connection.close()
+
+
+def _raw_exchange(port: int, request: bytes) -> bytes:
+    """Send bytes that `http.client` would refuse to send, and read the whole answer."""
+    received = b""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+        raw.settimeout(10)
+        raw.sendall(request)
+        while b"}" not in received:
+            chunk = raw.recv(8192)
+            if not chunk:
+                break
+            received += chunk
+    return received
+
+
+def test_an_unparseable_request_line_answers_json_and_names_nothing_sent(
+    served: tuple[int, HealthSnapshot], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The stdlib answers a one-word request line `400 Bad request syntax ('<it>')`.
+
+    No status line is asserted, and that is not an oversight: the stdlib has not parsed a
+    version yet, so `request_version` is still its `HTTP/0.9` default and
+    `send_response_only` writes no status line or headers for it -- the client gets the
+    body alone. What matters is which body, and that it is ours.
+    """
+    port, _ = served
+    received = _raw_exchange(port, f"GET{JUNK}\r\n\r\n".encode())
+    assert received == b'{"error":"bad_request"}'
+    assert JUNK.encode() not in received
+    assert b"<html>" not in received.lower()
+    captured = _await_log(capsys, 1)
+    assert JUNK not in captured.text
+    assert json.loads(captured.lines[0])["status"] == 400
+
+
+def test_an_over_long_request_line_answers_414_with_our_headers(
+    served: tuple[int, HealthSnapshot], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The stdlib's 414 path, which does reach the status line and headers.
+
+    `handle_one_request` reads at most 65537 bytes and calls `send_error(414)` with
+    `request_version` cleared, so unlike the case above this exercises `send_error` all the
+    way through `_respond` -- status line, `no-store`, `nosniff` and all.
+    """
+    port, _ = served
+    target = "/" + JUNK + "a" * 70000
+    received = _raw_exchange(port, f"GET {target} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+    head, _, body = received.partition(b"\r\n\r\n")
+    assert b"414" in head.split(b"\r\n")[0]
+    assert b"no-store" in head
+    assert b"nosniff" in head
+    assert b"application/json" in head
+    assert body == b'{"error":"request_too_long"}'
+    assert JUNK.encode() not in received
+    assert b"<html>" not in received.lower()
+    captured = _await_log(capsys, 1)
+    assert JUNK not in captured.text
+    assert json.loads(captured.lines[0])["status"] == 414
+
+
+def test_an_aborted_request_logs_one_line_and_no_traceback(
+    served: tuple[int, HealthSnapshot], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`BaseServer.handle_error` would print a traceback and the client's address.
+
+    One RST during the response is enough to trigger it, so a stranger could push
+    kilobytes per request -- carrying this package's absolute paths -- into the deploy's
+    logs. `HealthServer.handle_error` writes one `aborted` line instead.
+    """
+    port, _ = served
+    for _ in range(5):
+        raw = socket.create_connection(("127.0.0.1", port), timeout=10)
+        raw.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+        # Linger off, then close: an RST rather than a FIN, so the response write fails.
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        raw.close()
+    # At least one of the five must have raced the write; wait for whichever did, then
+    # assert on everything stderr holds.
+    deadline = time.monotonic() + 15.0
+    text = ""
+    while time.monotonic() < deadline:
+        text += capsys.readouterr().err
+        if any('"aborted"' in line for line in text.splitlines()):
+            break
+        _get(port, "/healthz")
+        time.sleep(0.05)
+    assert "Traceback" not in text
+    assert "kit/serve" not in text
+    assert "127.0.0.1" not in text
+    for line in text.splitlines():
+        if not line.startswith("{"):
+            continue
+        parsed = json.loads(line)
+        assert set(parsed) == set(LOG_FIELDS)
+        assert parsed["event"] in (EVENT_REQUEST, EVENT_ABORTED)
+
+
+def test_handle_error_writes_one_aborted_line_and_nothing_else(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The override itself, called directly: the race above decides only whether it runs."""
+    snapshot = evaluate(installed=__version__, commands=EXPECTED_COMMANDS)
+    server = build_server("127.0.0.1", 0, snapshot)
+    try:
+        server.handle_error(object(), ("198.51.100.7", 65000))
+    finally:
+        server.server_close()
     captured = capsys.readouterr()
-    assert JUNK not in captured.err
-    assert JUNK not in captured.out
-    assert "forged" not in captured.err
+    assert "Traceback" not in captured.err
+    assert "198.51.100.7" not in captured.err
+    lines = [line for line in captured.err.splitlines() if line.startswith("{")]
+    assert len(lines) == 1
+    assert json.loads(lines[0]) == {
+        "event": EVENT_ABORTED,
+        "route": ROUTE_UNKNOWN,
+        "method": METHOD_OTHER,
+        "status": 0,
+    }
+
+
+def test_log_error_writes_nothing(capsys: pytest.CaptureFixture[str]) -> None:
+    """Kept alongside the `log_message` override: the stdlib's also formats the request."""
+    assert HealthHandler.log_error is not BaseHTTPRequestHandler.log_error
+    assert HealthHandler.log_message is not BaseHTTPRequestHandler.log_message
 
 
 @pytest.mark.parametrize(
@@ -395,3 +614,123 @@ def test_serve_help_names_both_health_paths(capsys: pytest.CaptureFixture[str]) 
     text = capsys.readouterr().out
     for path in HEALTH_PATHS:
         assert path in text
+
+
+# --- the command actually serves, in a process of its own -----------------------------------
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def test_the_serve_command_run_as_a_process_answers_the_health_paths() -> None:
+    """`run_serve_command` could be gutted to `return 0` and every other test stays green.
+
+    The container step covers this on the real image, but `Container image` is not a
+    required check on `main` -- only `Lint, test, build, smoke` is -- so without this the
+    slice's headline property is not enforced at merge. `-P` keeps the checkout root off
+    `sys.path`, so this runs the installed package, as the image does.
+    """
+    port = _free_port()
+    process = subprocess.Popen(  # noqa: S603 -- fixed argv, no shell
+        [
+            sys.executable,
+            "-P",
+            "-c",
+            "import sys; from kit.cli import main; sys.exit(main(sys.argv[1:]))",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 30.0
+        last: Exception | None = None
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise AssertionError(f"serve exited early with {process.returncode}")
+            try:
+                status, body, _ = _get(port, "/api/health")
+            except OSError as not_up_yet:
+                last = not_up_yet
+                time.sleep(0.1)
+                continue
+            assert status == 200
+            assert json.loads(body)["status"] == "ok"
+            assert _get(port, "/healthz")[0] == 200
+            assert _get(port, "/")[0] == 404
+            return
+        raise AssertionError(f"serve never answered: {last!r}")
+    finally:
+        process.terminate()
+        process.wait(timeout=30)
+
+
+def test_a_port_already_in_use_exits_two_without_naming_the_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen(1)
+        port = int(taken.getsockname()[1])
+        assert main(["serve", "--host", "127.0.0.1", "--port", str(port)]) == 2
+        error = capsys.readouterr().err
+    assert f"could not bind port {port}" in error
+    # The resolver's or OS's own message can quote what it was handed; ours does not.
+    assert "Errno" not in error
+    assert "Traceback" not in error
+
+
+def test_the_response_forbids_sniffing_and_speaks_http_1_1(
+    served: tuple[int, HealthSnapshot],
+) -> None:
+    port, _ = served
+    connection = HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.request("GET", "/healthz")
+        response = connection.getresponse()
+        response.read()
+        assert response.version == 11, "HTTP/1.0 would close every connection"
+        assert response.getheader("X-Content-Type-Options") == "nosniff"
+    finally:
+        connection.close()
+
+
+def test_the_handler_has_a_read_timeout() -> None:
+    """Pinned by literal: the behavioural test below overrides it, so only this fixes the
+    deployed value. Without one, `HealthHandler.timeout` is `None` and a half-open
+    connection holds a thread for as long as the client cares to."""
+    assert HealthHandler.timeout == 10
+
+
+def test_a_silent_connection_is_closed_rather_than_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Connect, send nothing, and the server should hang up on its own.
+
+    One second rather than the deployed ten, so this costs a second instead of ten; the
+    mechanism is the same attribute either way.
+    """
+    monkeypatch.setattr(HealthHandler, "timeout", 1)
+    snapshot = evaluate(installed=__version__, commands=EXPECTED_COMMANDS)
+    server = build_server("127.0.0.1", 0, snapshot)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=20) as raw:
+            raw.settimeout(20)
+            started = time.monotonic()
+            closed = raw.recv(4096)
+            waited = time.monotonic() - started
+        assert closed in (b"", b'{"error":"timeout"}') or b"408" in closed
+        assert waited < 15, f"the connection was held for {waited:.1f}s"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)

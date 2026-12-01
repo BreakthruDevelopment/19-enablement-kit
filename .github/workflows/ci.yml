@@ -91,7 +91,8 @@ jobs:
           done
           curl -fsS "http://127.0.0.1:3000/healthz" | tee health.out
           grep -q '"status":"ok"' health.out
-          curl -fsS "http://127.0.0.1:3000/api/health" | grep -q '"status":"ok"'
+          curl -fsS "http://127.0.0.1:3000/api/health" | tee api-health.out
+          grep -q '"status":"ok"' api-health.out
           code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:3000/no-such-path")
           test "$code" = 404
       # No PORT is set on the deployed function -- the stack sets AWS_LWA_PORT and relies on the
@@ -104,4 +105,5 @@ jobs:
             if curl -fsS -o /dev/null "http://127.0.0.1:9123/api/health"; then break; fi
             sleep 0.5
           done
-          curl -fsS "http://127.0.0.1:9123/api/health" | grep -q '"status":"ok"'
+          curl -fsS "http://127.0.0.1:9123/api/health" | tee port-health.out
+          grep -q '"status":"ok"' port-health.out

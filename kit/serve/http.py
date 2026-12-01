@@ -11,7 +11,16 @@ repo that unauthenticated strangers reach:
    writes `self.requestline` -- the raw bytes a stranger sent -- to stderr, so it is
    overridden rather than left alone. What is logged instead is a fixed key set whose
    values are a closed set of tokens and a status code. The path is reduced to `health` or
-   `unknown` before it is ever written.
+   `unknown` before it is ever written. Two further routes to stderr had to be closed, both
+   found in review and neither reachable through `log_message`:
+
+   * `socketserver.BaseServer.handle_error` prints a traceback -- with the client's address
+     and this package's absolute paths -- when a handler raises, which an aborted request
+     does on the body write. `HealthServer` overrides it into one `aborted` log line.
+   * `BaseHTTPRequestHandler.send_error` puts the request into both the status line and an
+     HTML body (`501 Unsupported method ('FROBNICATE...')`), and the stdlib calls it for an
+     unknown method and for an unparseable request line. It is overridden to answer the
+     same fixed JSON as every other response.
 3. **No privileged work happens.** The spec marks both endpoints public, and they read the
    snapshot and nothing else: no principal, no `assert_can`, no sandbox, no model call, no
    session. There is nothing here for a capability to guard, and inventing one would
@@ -34,12 +43,15 @@ from urllib.parse import urlsplit
 from kit.serve.health import HealthSnapshot
 
 __all__ = [
+    "EVENT_ABORTED",
+    "EVENT_REQUEST",
     "HEALTH_PATHS",
     "LOG_FIELDS",
     "METHOD_OTHER",
     "ROUTE_HEALTH",
     "ROUTE_UNKNOWN",
     "HealthHandler",
+    "HealthServer",
     "build_server",
     "classify",
     "log_line",
@@ -60,8 +72,16 @@ ROUTE_UNKNOWN: Final = "unknown"
 _METHOD_TOKENS: Final = frozenset({"get", "head"})
 METHOD_OTHER: Final = "other"
 
-# Every key a serve log line may carry.
+# Every key a serve log line may carry, and every value `event` may take. Pinned by
+# literal in the tests: a set-equality assertion alone would not notice a key added to both
+# the constant and the line.
 LOG_FIELDS: Final = ("event", "route", "method", "status")
+
+EVENT_REQUEST: Final = "request"
+# A connection that died before its response was written. Carries no address and no
+# traceback: that it happened is the whole of what is useful, and the rest is the client's.
+EVENT_ABORTED: Final = "aborted"
+_EVENTS: Final = frozenset({EVENT_REQUEST, EVENT_ABORTED})
 
 # What `Server:` says. Named for what it is, not `_TOKEN`: the stdlib default names the Python
 # version, which is free reconnaissance.
@@ -69,13 +89,33 @@ _SERVER_HEADER: Final = "kit"
 _NOT_FOUND_BODY: Final = {"error": "not_found"}
 _NOT_ALLOWED_BODY: Final = {"error": "method_not_allowed"}
 
+# The only `error` values a response may carry, by status. A status outside this map answers
+# `bad_request`: the token comes from the table, never from the status's own phrase, which
+# the stdlib builds from the request.
+_ERROR_TOKENS: Final = {
+    HTTPStatus.BAD_REQUEST: "bad_request",
+    HTTPStatus.NOT_FOUND: "not_found",
+    HTTPStatus.METHOD_NOT_ALLOWED: "method_not_allowed",
+    HTTPStatus.REQUEST_TIMEOUT: "timeout",
+    HTTPStatus.REQUEST_URI_TOO_LONG: "request_too_long",
+    HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE: "request_too_long",
+    HTTPStatus.SERVICE_UNAVAILABLE: "unready",
+}
+
 
 def classify(path: str) -> str:
     """The log token for a request path. Exact matches only; everything else is `unknown`."""
     return ROUTE_HEALTH if path in HEALTH_PATHS else ROUTE_UNKNOWN
 
 
-def log_line(*, route: str, method: str, status: int, stream: TextIO | None = None) -> str:
+def log_line(
+    *,
+    route: str,
+    method: str,
+    status: int,
+    event: str = EVENT_REQUEST,
+    stream: TextIO | None = None,
+) -> str:
     """Write one JSON object to stderr over `LOG_FIELDS`, and return what was written.
 
     The caller has already reduced the route and method to tokens. The belt-and-braces
@@ -84,7 +124,7 @@ def log_line(*, route: str, method: str, status: int, stream: TextIO | None = No
     """
     line = json.dumps(
         {
-            "event": "request",
+            "event": event if event in _EVENTS else EVENT_REQUEST,
             "route": route if route in (ROUTE_HEALTH, ROUTE_UNKNOWN) else ROUTE_UNKNOWN,
             "method": method if method in _METHOD_TOKENS else METHOD_OTHER,
             "status": status if 100 <= status <= 599 else 0,
@@ -100,6 +140,11 @@ class HealthHandler(BaseHTTPRequestHandler):
     """Serves the two health paths from a snapshot taken before the server started."""
 
     protocol_version = "HTTP/1.1"
+
+    # A read timeout, so a half-open connection releases its thread instead of holding one
+    # for as long as the client cares to. `handle_one_request` turns the timeout into a
+    # closed connection.
+    timeout = 10
 
     def __init__(self, *args: Any, snapshot: HealthSnapshot, **kwargs: Any) -> None:
         # Before `super().__init__`: the base class handles the whole request inside its
@@ -121,8 +166,15 @@ class HealthHandler(BaseHTTPRequestHandler):
     # -- routing ----------------------------------------------------------------------
 
     def _method_token(self) -> str:
-        token = self.command.lower()
+        # `getattr`, because `send_error` runs for a request line that never parsed, and
+        # `command` and `path` are unset then.
+        command = getattr(self, "command", None)
+        token = command.lower() if isinstance(command, str) else METHOD_OTHER
         return token if token in _METHOD_TOKENS else METHOD_OTHER
+
+    def _route_token(self) -> str:
+        path = getattr(self, "path", None)
+        return classify(urlsplit(path).path) if isinstance(path, str) else ROUTE_UNKNOWN
 
     def _respond(self, status: HTTPStatus, body: dict[str, object], *, with_body: bool) -> None:
         payload = json.dumps(body, separators=(",", ":"), sort_keys=True).encode()
@@ -136,6 +188,27 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if with_body:
             self.wfile.write(payload)
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        """Answer the stdlib's error paths ourselves, dropping `message` and `explain`.
+
+        The stdlib builds both from the request: the status line becomes
+        `501 Unsupported method ('<whatever was sent>')` and the body an HTML page
+        repeating it. `%r` and `html.escape` keep that from being an injection, but it is
+        still the request coming back, and those responses carry neither `no-store` nor
+        `nosniff`. A method we do not implement is answered 405 with `Allow`, which is what
+        the header on every other refusal already promises -- the stdlib's own answer is
+        501, and the two disagreeing is how `TRACE` ended up outside the contract.
+        """
+        if code == HTTPStatus.NOT_IMPLEMENTED:
+            self._refuse_method()
+            return
+        try:
+            status = HTTPStatus(code)
+        except ValueError:
+            status = HTTPStatus.BAD_REQUEST
+        self._respond(status, {"error": _ERROR_TOKENS.get(status, "bad_request")}, with_body=True)
+        log_line(route=self._route_token(), method=self._method_token(), status=status.value)
 
     def _handle(self, *, with_body: bool) -> None:
         path = urlsplit(self.path).path
@@ -159,7 +232,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def _refuse_method(self) -> None:
         self._respond(HTTPStatus.METHOD_NOT_ALLOWED, dict(_NOT_ALLOWED_BODY), with_body=True)
         log_line(
-            route=classify(urlsplit(self.path).path),
+            route=self._route_token(),
             method=self._method_token(),
             status=HTTPStatus.METHOD_NOT_ALLOWED.value,
         )
@@ -171,9 +244,22 @@ class HealthHandler(BaseHTTPRequestHandler):
     do_OPTIONS = _refuse_method
 
 
-def build_server(host: str, port: int, snapshot: HealthSnapshot) -> ThreadingHTTPServer:
+class HealthServer(ThreadingHTTPServer):
+    """`ThreadingHTTPServer` with its error path closed.
+
+    `BaseServer.handle_error` prints `traceback.print_exc()` plus the client's address to
+    stderr. A client that aborts mid-response makes the body write raise, so one RST is
+    enough to push a kilobyte of traceback -- carrying this package's absolute paths and
+    that address -- into the deploy's logs, per request. One line instead.
+    """
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        log_line(event=EVENT_ABORTED, route=ROUTE_UNKNOWN, method=METHOD_OTHER, status=0)
+
+
+def build_server(host: str, port: int, snapshot: HealthSnapshot) -> HealthServer:
     """Bind a server. `port` 0 asks the kernel for a free one, which is what tests use."""
-    return ThreadingHTTPServer((host, port), partial(HealthHandler, snapshot=snapshot))
+    return HealthServer((host, port), partial(HealthHandler, snapshot=snapshot))
 
 
 def serve_forever(server: ThreadingHTTPServer) -> None:
