@@ -85,9 +85,28 @@ def test_build_stage_installs_from_a_checked_lock() -> None:
     assert "--frozen" not in sync[0]
 
 
-def test_cmd_is_still_version_until_the_http_surface_exists() -> None:
-    # Deliberate: slice 19.11 owns the serving command. Change this test with that slice.
-    assert _runner()[_index("CMD ")] == 'CMD ["--version"]'
+def test_cmd_serves_rather_than_printing_and_exiting() -> None:
+    # Was `CMD ["--version"]`, deferred to slice 19.11. Issue #28 took it: a package_type="Image"
+    # Lambda needs a server to proxy to, and a command that prints one line and exits fails init
+    # on every invoke. 19.11 adds `GET /` to the same server; it does not change this line.
+    assert _runner()[_index("CMD ")] == 'CMD ["serve"]'
+
+
+def test_the_cmd_is_a_command_the_cli_actually_has() -> None:
+    """A `CMD` naming a command the parser does not register would fail only at deploy."""
+    import argparse
+
+    from kit.cli import build_parser
+
+    command = re.fullmatch(r'CMD \["([a-z-]+)"\]', _runner()[_index("CMD ")])
+    assert command, "the CMD must be a single-word exec-form command"
+    groups = [
+        action
+        for action in build_parser()._actions
+        if isinstance(action, argparse._SubParsersAction)
+    ]
+    assert len(groups) == 1
+    assert command.group(1) in groups[0].choices
 
 
 # --- The architecture check, run rather than read ------------------------------------------------

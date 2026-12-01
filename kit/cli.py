@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,6 +15,7 @@ from kit.plan.command import register_plan
 from kit.scaffold.command import register_new, run_new
 from kit.scout.command import engineer_from_environment as scout_principal
 from kit.scout.command import register_scout, run_scout_command
+from kit.serve.command import register_serve, run_serve_command
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -27,6 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_erp(commands)
     register_scout(commands)
     register_plan(commands)
+    register_serve(commands)
 
     review = commands.add_parser(
         "review", help="run the review passes over a diff, against the written criteria"
@@ -98,6 +101,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_new(args)
     if command == "erp":
         return run_erp_command(args)
+    if command == "serve":
+        # The server itself is imported inside `run_serve_command`, not here: this branch
+        # costs argparse and nothing more until someone asks to serve.
+        return run_serve_command(args, os.environ)
     if command == "scout":
         return run_scout_command(args.root, principal=scout_principal(), replay_dir=args.replay)
     if command == "review":
