@@ -269,19 +269,29 @@ class HealthHandler(BaseHTTPRequestHandler):
         the next request on a keep-alive connection starts parsing in the middle of it, so
         `POST /healthz` with four bytes made the *following* `GET /healthz` answer 405, and
         a chunked body made it answer nothing at all. Any declared body therefore closes the
-        connection. A `Content-Length` that does not parse counts as a body: it is the
-        unparseable ones that most need the connection gone.
+        connection.
+
+        **The question is whether a framing header is present, not what it says.** The first
+        version of this asked what the values meant -- a non-empty `Transfer-Encoding`, a
+        `Content-Length` above zero -- and review found two ways through it that reproduced
+        the symptom above exactly: `Content-Length: -4` (`int("-4") > 0` is False) and a
+        `Transfer-Encoding:` with an empty value. Both left bytes in the socket and the
+        following `GET /healthz` answered 405. A header that frames a body cannot be
+        interpreted here, because interpreting it is precisely what this handler does not do;
+        its presence is the whole of what is knowable. So: any `Transfer-Encoding` at all, and
+        any `Content-Length` that is not exactly zero -- unparseable included, since those
+        most need the connection gone.
         """
         headers = getattr(self, "headers", None)
         if headers is None:
             return False
-        if (headers.get("Transfer-Encoding") or "").strip():
+        if headers.get("Transfer-Encoding") is not None:
             return True
         raw = headers.get("Content-Length")
         if raw is None:
             return False
         try:
-            return int(raw.strip()) > 0
+            return int(raw.strip()) != 0
         except ValueError:
             return True
 

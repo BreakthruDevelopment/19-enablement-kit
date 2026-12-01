@@ -904,12 +904,50 @@ def test_a_content_length_that_does_not_parse_closes(
     assert b"bad_request" not in received
 
 
-def test_a_zero_content_length_is_not_a_body(served: tuple[int, HealthSnapshot]) -> None:
-    """The boundary: `Content-Length: 0` declares no body, so the connection is reused."""
+@pytest.mark.parametrize(
+    ("header", "label"),
+    [
+        (b"Content-Length: -4", "a negative length"),
+        (b"Transfer-Encoding:", "an empty transfer-encoding"),
+        (b"Transfer-Encoding:   ", "a whitespace transfer-encoding"),
+        (b"Content-Length: +4", "a signed length"),
+        (b"Content-Length:  4 ", "a padded length"),
+        (b"Transfer-Encoding: identity", "a transfer-encoding this server does not apply"),
+    ],
+)
+def test_any_framing_header_closes_whatever_its_value_says(
+    served: tuple[int, HealthSnapshot], header: bytes, label: str
+) -> None:
+    """The rule is presence, not value, and these are the ways the value version let through.
+
+    `Content-Length: -4` and an empty `Transfer-Encoding` both reproduced N1's headline
+    symptom at review: 200 with no close, and the next `GET /healthz` on the same socket
+    answering 405. Interpreting a framing header is exactly what this handler does not do,
+    so its presence has to be the whole of the test.
+    """
+    port, _ = served
+    received = _exchange_two_bytes(
+        port,
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\n" + header + b"\r\n\r\nXXXX",
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    assert b"200" in received.split(b"\r\n")[0], f"{label}: {received[:80]!r}"
+    assert b"close" in received.lower(), f"{label} did not close: {received!r}"
+    assert _bodies(received) == 1, f"{label} let a second answer through: {received!r}"
+    assert b"method_not_allowed" not in received, f"{label} desynced: {received!r}"
+    assert b"bad_request" not in received, f"{label} desynced: {received!r}"
+
+
+@pytest.mark.parametrize("header", [b"Content-Length: 0", b"Content-Length:  0 "])
+def test_a_zero_content_length_is_not_a_body(
+    served: tuple[int, HealthSnapshot], header: bytes
+) -> None:
+    """The boundary, and the reason the rule is `!= 0` rather than "any length at all":
+    `Content-Length: 0` declares no body, so the connection is still reused."""
     port, _ = served
     responses = _exchange_two(
         port,
-        b"GET /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\n" + header + b"\r\n\r\n",
         b"GET /api/health HTTP/1.1\r\nHost: x\r\n\r\n",
     )
     assert len(responses) == 2, "a zero-length body should not close the connection"
