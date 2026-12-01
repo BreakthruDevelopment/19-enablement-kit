@@ -764,12 +764,8 @@ def test_a_silent_connection_is_closed_rather_than_held(
 # dropped the stdlib's `Connection: close`.
 
 
-def _exchange_two(port: int, first: bytes, second: bytes) -> list[bytes]:
-    """Send two requests down one connection and return the raw responses, split on status.
-
-    If the server closed after the first -- which is the point of these tests -- the second
-    send either fails or is ignored, and only one response comes back.
-    """
+def _exchange_two_bytes(port: int, first: bytes, second: bytes) -> bytes:
+    """Send two requests down one connection and return every byte that came back."""
     received = b""
     with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
         raw.settimeout(10)
@@ -787,6 +783,24 @@ def _exchange_two(port: int, first: bytes, second: bytes) -> list[bytes]:
             if not chunk:
                 break
             received += chunk
+    return received
+
+
+def _bodies(received: bytes) -> int:
+    """How many JSON bodies came back.
+
+    Counting status lines is not enough and that is not a detail: a malformed request line
+    is answered as HTTP/0.9, with no status line at all, so splitting on `HTTP/1.1` counts one
+    response where two arrived. Mutation-testing caught a guard passing for exactly that
+    reason -- dropping the `Transfer-Encoding` branch let a second, status-line-less 400
+    through and the test still read "one response".
+    """
+    return received.count(b'{"')
+
+
+def _exchange_two(port: int, first: bytes, second: bytes) -> list[bytes]:
+    """The responses that carried a status line. Use `_bodies` to count all of them."""
+    received = _exchange_two_bytes(port, first, second)
     return [b"HTTP/1.1" + part for part in received.split(b"HTTP/1.1") if part]
 
 
@@ -806,6 +820,7 @@ def test_a_post_with_a_body_does_not_desync_the_next_request(
     assert len(responses) == 1, f"the connection should have closed, got {len(responses)}"
     assert b"405" in responses[0].split(b"\r\n")[0]
     assert b"close" in responses[0].lower()
+    assert _bodies(b"".join(responses)) == 1
 
 
 def test_a_chunked_body_does_not_leave_the_next_request_unanswered(
@@ -844,14 +859,17 @@ def test_a_chunked_get_closes_even_though_it_answers_200(
     a 405, so the at-or-above-400 rule closed the connection and the body check was never
     what mattered. A chunked GET to a health path is answered 200 and still must close."""
     port, _ = served
-    responses = _exchange_two(
+    received = _exchange_two_bytes(
         port,
         b"GET /healthz HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
         b"4\r\nXXXX\r\n0\r\n\r\n",
         b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
     )
-    assert len(responses) == 1, f"a chunked GET must close, got {len(responses)} responses"
-    assert b"200" in responses[0].split(b"\r\n")[0]
+    assert b"200" in received.split(b"\r\n")[0]
+    # Counted from the bytes, not from status lines: without the close, the leftover
+    # `4\r\nXXXX...` parses as a request line and draws a second, status-line-less answer.
+    assert _bodies(received) == 1, f"a chunked GET must close: {received!r}"
+    assert b"bad_request" not in received
 
 
 def test_a_content_length_that_does_not_parse_closes(
@@ -864,13 +882,14 @@ def test_a_content_length_that_does_not_parse_closes(
     "no body" would desync the next request exactly as a parseable one did.
     """
     port, _ = served
-    responses = _exchange_two(
+    received = _exchange_two_bytes(
         port,
         b"GET /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\nXXXX",
         b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
     )
-    assert len(responses) == 1, f"an unparseable length must close, got {len(responses)}"
-    assert b"200" in responses[0].split(b"\r\n")[0]
+    assert b"200" in received.split(b"\r\n")[0]
+    assert _bodies(received) == 1, f"an unparseable length must close: {received!r}"
+    assert b"bad_request" not in received
 
 
 def test_a_zero_content_length_is_not_a_body(served: tuple[int, HealthSnapshot]) -> None:
