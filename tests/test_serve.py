@@ -527,6 +527,27 @@ def test_log_error_writes_nothing(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 @pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        (EVENT_REQUEST, EVENT_REQUEST),
+        (EVENT_ABORTED, EVENT_ABORTED),
+        # Mutation-testing this branch found it untested while route and method were not:
+        # nothing passed `log_line` an event outside the closed set.
+        ("forged", EVENT_REQUEST),
+        ("", EVENT_REQUEST),
+        ('x", "injected": "y', EVENT_REQUEST),
+    ],
+)
+def test_log_line_replaces_an_event_outside_its_closed_set(
+    event: str, expected: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    written = json.loads(log_line(event=event, route=ROUTE_HEALTH, method="get", status=200))
+    assert written["event"] == expected
+    assert set(written) == set(LOG_FIELDS)
+    assert "injected" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
     ("route", "method", "status", "expected"),
     [
         ("/etc/passwd", "get", 404, (ROUTE_UNKNOWN, "get", 404)),
