@@ -148,7 +148,15 @@ def _emit(line: str, stream: TextIO | None) -> None:
     flush -- and under `PYTHONUNBUFFERED=1` each reaches the stream on its own. Two handler
     threads logging at once therefore produce `{...}{...}` on one line and an empty line
     after it, which is not a JSON line and not what `AGENTS.md` asks for. The newline is
-    part of the string here, and the lock makes the pair indivisible.
+    part of the string here, and the lock keeps a second thread out while this one writes.
+
+    What each half carries: the single write is what fixes the defect, and
+    `test_concurrent_log_writes_stay_one_line_each_when_unbuffered` is what holds it. The
+    lock covers the case a single write does not -- a stream that hands its bytes over in
+    pieces -- and `test_the_write_lock_keeps_two_threads_out_of_one_line` is what holds
+    that. The `flush` is inside the lock for tidiness rather than for correctness: moving
+    it out changes nothing, because a serialized write leaves only whole lines in the
+    buffer.
     """
     target = sys.stderr if stream is None else stream
     with _WRITE_LOCK:
@@ -281,17 +289,26 @@ class HealthHandler(BaseHTTPRequestHandler):
         its presence is the whole of what is knowable. So: any `Transfer-Encoding` at all, and
         any `Content-Length` that is not exactly zero -- unparseable included, since those
         most need the connection gone.
+
+        `get_all`, not `get`, for the same reason one step further out. `get` returns the
+        *first* of a repeated header, so `Content-Length: 0` followed by `Content-Length: 4`
+        read as a zero-length body and desynced the next request on the connection exactly
+        as the single-header cases did. RFC 7230  3.3.3 tells a recipient to reject a message
+        with conflicting lengths rather than pick one, and picking one is the only other
+        option here, so more than one `Content-Length` closes whatever the values say.
         """
         headers = getattr(self, "headers", None)
         if headers is None:
             return False
         if headers.get("Transfer-Encoding") is not None:
             return True
-        raw = headers.get("Content-Length")
-        if raw is None:
+        lengths = headers.get_all("Content-Length")
+        if not lengths:
             return False
+        if len(lengths) > 1:
+            return True
         try:
-            return int(raw.strip()) != 0
+            return int(lengths[0].strip()) != 0
         except ValueError:
             return True
 

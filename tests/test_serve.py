@@ -776,16 +776,16 @@ def test_a_silent_connection_is_closed_rather_than_held(
 # dropped the stdlib's `Connection: close`.
 
 
-def _exchange_two_bytes(port: int, first: bytes, second: bytes) -> bytes:
-    """Send two requests down one connection and return every byte that came back."""
+def _exchange_bytes(port: int, *requests: bytes) -> bytes:
+    """Send requests down one connection, in order, and return every byte that came back."""
     received = b""
     with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
         raw.settimeout(10)
-        raw.sendall(first)
-        time.sleep(0.3)
-        # The server may already have closed, which is what several of these assert.
-        with contextlib.suppress(OSError):
-            raw.sendall(second)
+        for request in requests:
+            # The server may already have closed, which is what several of these assert.
+            with contextlib.suppress(OSError):
+                raw.sendall(request)
+            time.sleep(0.3)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             try:
@@ -796,6 +796,11 @@ def _exchange_two_bytes(port: int, first: bytes, second: bytes) -> bytes:
                 break
             received += chunk
     return received
+
+
+def _exchange_two_bytes(port: int, first: bytes, second: bytes) -> bytes:
+    """Two requests down one connection: the shape most of these tests want."""
+    return _exchange_bytes(port, first, second)
 
 
 def _bodies(received: bytes) -> int:
@@ -913,6 +918,10 @@ def test_a_content_length_that_does_not_parse_closes(
         (b"Content-Length: +4", "a signed length"),
         (b"Content-Length:  4 ", "a padded length"),
         (b"Transfer-Encoding: identity", "a transfer-encoding this server does not apply"),
+        # Repeated, which `get` could not see: it returns the first. `0` first is the one
+        # that got through, since the first version read it and stopped.
+        (b"Content-Length: 0\r\nContent-Length: 4", "two lengths, the harmless one first"),
+        (b"Content-Length: 4\r\nContent-Length: 0", "two lengths, the other way round"),
     ],
 )
 def test_any_framing_header_closes_whatever_its_value_says(
@@ -924,6 +933,10 @@ def test_any_framing_header_closes_whatever_its_value_says(
     symptom at review: 200 with no close, and the next `GET /healthz` on the same socket
     answering 405. Interpreting a framing header is exactly what this handler does not do,
     so its presence has to be the whole of the test.
+
+    The two repeated-length cases are the same lesson one layer out, and the second review
+    round found them: `headers.get` returns the *first* `Content-Length`, so a `0` in front
+    of a `4` read as no body and desynced the connection exactly as a lone `-4` did.
     """
     port, _ = served
     received = _exchange_two_bytes(
@@ -976,15 +989,30 @@ def test_an_error_closes_instead_of_answering_again_and_again(
 
     The stdlib sends one and hangs up. Unbounded responses per connection is a log and
     bandwidth amplifier, however small each one is.
+
+    **The ordinary GET in front of the long line is the test, not scene-setting.** Sent
+    first, as this was originally written, the long line arrives on a connection whose
+    `close_connection` `handle()` has already set for the first request, so it draws one
+    414 and a close whether or not `_respond` closes on an error -- the assertion held for
+    a reason that had nothing to do with the property it is named for. Measured: with the
+    error-close removed, the old shape still **passed**, while this one fails and the
+    connection carries 15 x 414 and a 400. The guard is the same two lines; what changed is
+    that it can now fail.
     """
     port, _ = served
-    responses = _exchange_two(
+    received = _exchange_bytes(
         port,
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
         b"GET /" + b"a" * 1_000_000 + b" HTTP/1.1\r\nHost: x\r\n\r\n",
         b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
     )
-    assert len(responses) == 1, f"expected one 414 and a close, got {len(responses)}"
-    assert b"414" in responses[0].split(b"\r\n")[0]
+    responses = [b"HTTP/1.1" + part for part in received.split(b"HTTP/1.1") if part]
+    assert len(responses) == 2, f"expected a 200, one 414 and a close, got {len(responses)}"
+    assert b"200" in responses[0].split(b"\r\n")[0], f"the keep-alive GET: {received[:80]!r}"
+    assert b"414" in responses[1].split(b"\r\n")[0], f"the long line: {received[:200]!r}"
+    # `_bodies`, not the status-line count: a second answer to the long line can arrive
+    # without a status line at all, which is how the HTTP/0.9 path slipped a 400 through.
+    assert _bodies(received) == 2, f"something answered a third time: {received!r}"
 
 
 def test_a_head_refusal_carries_no_body(served: tuple[int, HealthSnapshot]) -> None:
@@ -1156,8 +1184,13 @@ def test_concurrent_log_writes_stay_one_line_each_when_unbuffered() -> None:
     instead of being coalesced in a buffer. `-P` keeps the checkout off `sys.path`, so this
     runs the installed package. Measured against the `print()` version this replaces: 408
     of 6400 lines were two concatenated objects and 540 spurious empty lines came with
-    them, so the exact-count assertion below is what catches a regression -- a parse loop
-    alone would not notice the empty ones.
+    them.
+
+    Which assertion does the work, measured rather than assumed: the `json.loads` loop is
+    what catches the defect, and the **exact count does not** -- a split line and the
+    merged line that follows it cancel out, so the total is unchanged. The count is kept
+    because it pins the two constants above, but anyone trimming "the redundant parse loop"
+    would uncover the finding entirely.
     """
     expected = _CONCURRENT_THREADS * _CONCURRENT_LINES
     source = _CONCURRENT_SOURCE.replace("LINES", str(_CONCURRENT_LINES)).replace(
