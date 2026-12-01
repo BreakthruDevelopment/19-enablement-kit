@@ -26,6 +26,15 @@ repo that unauthenticated strangers reach:
    session. There is nothing here for a capability to guard, and inventing one would
    suggest this surface can reach something it cannot.
 
+4. **Every line written is written whole.** This is a threading server, so two handlers
+   log at once, and the container runs unbuffered (`PYTHONUNBUFFERED=1` in the
+   `Dockerfile`), which means a write reaches the stream immediately rather than waiting
+   for a buffer. `print(line)` writes the object and its newline as two separate writes, so
+   another thread's object could land between them: measured at 16 threads, 408 of 6400
+   lines came out as two concatenated objects, and 540 extra empty lines came with them.
+   Since the whole point of the fixed key set is that something downstream can parse these,
+   `_emit` writes `line + "\n"` in one call while holding a lock, and flushes inside it.
+
 `Server:` is pinned to a fixed token: the stdlib default names the Python version, which is
 free reconnaissance and no use to anyone else.
 """
@@ -34,6 +43,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -126,6 +136,25 @@ _ERROR_TOKENS: Final = {
     HTTPStatus.SERVICE_UNAVAILABLE: "unready",
 }
 
+# One lock for both line shapes, because they share one stream. Held across the write and
+# the flush: a flush of a half-written line is the same defect as two writes.
+_WRITE_LOCK: Final = threading.Lock()
+
+
+def _emit(line: str, stream: TextIO | None) -> None:
+    """Write one complete line, so a concurrent writer cannot land inside it.
+
+    `print(line, file=..., flush=True)` is three operations -- the object, the newline, the
+    flush -- and under `PYTHONUNBUFFERED=1` each reaches the stream on its own. Two handler
+    threads logging at once therefore produce `{...}{...}` on one line and an empty line
+    after it, which is not a JSON line and not what `AGENTS.md` asks for. The newline is
+    part of the string here, and the lock makes the pair indivisible.
+    """
+    target = sys.stderr if stream is None else stream
+    with _WRITE_LOCK:
+        target.write(line + "\n")
+        target.flush()
+
 
 def classify(path: str) -> str:
     """The log token for a request path. Exact matches only; everything else is `unknown`."""
@@ -156,7 +185,7 @@ def log_line(
         separators=(",", ":"),
         sort_keys=True,
     )
-    print(line, file=stream if stream is not None else sys.stderr, flush=True)
+    _emit(line, stream)
     return line
 
 
@@ -174,7 +203,7 @@ def lifecycle_line(*, event: str, port: int = NO_PORT, stream: TextIO | None = N
         separators=(",", ":"),
         sort_keys=True,
     )
-    print(line, file=stream if stream is not None else sys.stderr, flush=True)
+    _emit(line, stream)
     return line
 
 

@@ -21,6 +21,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
+from typing import TextIO, cast
 
 import pytest
 
@@ -1082,3 +1083,116 @@ def test_a_started_server_logs_one_listening_line_and_no_prose() -> None:
     for line in lines:
         parsed = json.loads(line)
         assert set(parsed) in (set(LOG_FIELDS), set(LIFECYCLE_FIELDS))
+
+
+# 16 threads x 100 lines each. The defect this covers is a race, so the count has to be
+# large enough to hit it reliably: measured against the `print()` version, 16 x 400 gave
+# 408 malformed lines of 6400, and 16 x 100 still gives dozens. Two shapes, interleaved,
+# because both go to the same stream and one lock has to cover both.
+_CONCURRENT_THREADS = 16
+_CONCURRENT_LINES = 100
+_CONCURRENT_SOURCE = """
+import sys, threading
+from kit.serve.http import lifecycle_line, log_line
+
+def worker(n):
+    for i in range(LINES):
+        if i % 2:
+            log_line(route="health", method="get", status=200)
+        else:
+            lifecycle_line(event="listening", port=3000)
+
+threads = [threading.Thread(target=worker, args=(n,)) for n in range(THREADS)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+"""
+
+
+def test_concurrent_log_writes_stay_one_line_each_when_unbuffered() -> None:
+    """Codex's finding, asserted: a line written by two threads at once is still one line.
+
+    `-u` is the test's half of the Dockerfile's `PYTHONUNBUFFERED=1`: it is the unbuffered
+    stream that makes the race visible, because each write reaches stderr on its own
+    instead of being coalesced in a buffer. `-P` keeps the checkout off `sys.path`, so this
+    runs the installed package. Measured against the `print()` version this replaces: 408
+    of 6400 lines were two concatenated objects and 540 spurious empty lines came with
+    them, so the exact-count assertion below is what catches a regression -- a parse loop
+    alone would not notice the empty ones.
+    """
+    expected = _CONCURRENT_THREADS * _CONCURRENT_LINES
+    source = _CONCURRENT_SOURCE.replace("LINES", str(_CONCURRENT_LINES)).replace(
+        "THREADS", str(_CONCURRENT_THREADS)
+    )
+    finished = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+        [sys.executable, "-P", "-u", "-c", source],
+        capture_output=True,
+        text=True,
+        timeout=50,
+        check=True,
+    )
+    assert finished.stdout == "", f"the log wrote to stdout: {finished.stdout!r}"
+    segments = finished.stderr.split("\n")
+    # One trailing empty segment is the last line's own newline. Any other empty segment is
+    # a newline that arrived on its own, which is the second half of the defect.
+    assert segments[-1] == "", "stderr did not end with a newline"
+    lines = segments[:-1]
+    assert len(lines) == expected, f"expected {expected} whole lines, got {len(lines)}"
+    for line in lines:
+        parsed = json.loads(line)  # raises on two concatenated objects, which is the point
+        assert set(parsed) in (set(LOG_FIELDS), set(LIFECYCLE_FIELDS))
+
+
+class _SplittingStream:
+    """A stream whose `write` reaches the buffer a character at a time.
+
+    The concurrency test above cannot fail for a missing lock on its own: CPython's GIL
+    makes one small `write()` to an unbuffered stream effectively indivisible, so dropping
+    the lock and keeping the single write still passes it. That survival is not proof the
+    lock is dead weight -- it is proof the test only covers the single write -- so this
+    stream makes the other half falsifiable by doing explicitly what a stream is allowed to
+    do: hand the bytes over in pieces, yielding between them.
+    """
+
+    def __init__(self) -> None:
+        self.chunks: list[str] = []
+
+    def write(self, text: str) -> int:
+        for char in text:
+            self.chunks.append(char)
+            time.sleep(0.0005)  # long enough that the scheduler actually switches threads
+        return len(text)
+
+    def flush(self) -> None:
+        return None
+
+
+def test_the_write_lock_keeps_two_threads_out_of_one_line() -> None:
+    """Two threads, one stream that writes in pieces: every line must still arrive whole."""
+    stream = _SplittingStream()
+    threads = [
+        threading.Thread(
+            target=lambda: [
+                log_line(
+                    route=ROUTE_HEALTH,
+                    method="get",
+                    status=200,
+                    stream=cast("TextIO", stream),
+                )
+                for _ in range(3)
+            ]
+        )
+        for _ in range(4)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    written = "".join(stream.chunks)
+    segments = written.split("\n")
+    assert segments[-1] == ""
+    lines = segments[:-1]
+    assert len(lines) == 12, f"expected 12 whole lines, got {len(lines)}"
+    for line in lines:
+        assert set(json.loads(line)) == set(LOG_FIELDS)
