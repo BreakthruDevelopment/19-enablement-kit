@@ -88,6 +88,22 @@ def test_a_later_slice_adding_a_command_does_not_turn_health_red() -> None:
     assert evaluate(installed=__version__, commands=EXPECTED_COMMANDS | {"future"}).ok
 
 
+def test_the_expected_commands_are_pinned_by_literal() -> None:
+    """Same shape of hole: `test_each_expected_command_going_missing_is_unready` is
+    parametrized over this set, so dropping a command from it would quietly drop a case and
+    leave health green on an image whose CLI lost that command."""
+    assert sorted(EXPECTED_COMMANDS) == [
+        "erp",
+        "new",
+        "plan",
+        "review",
+        "review-ci",
+        "scout",
+        "serve",
+        "session",
+    ]
+
+
 def test_the_cli_registers_every_command_the_snapshot_expects() -> None:
     import argparse
 
@@ -146,9 +162,17 @@ def test_both_health_paths_answer_200_with_the_same_body(
     assert headers["Cache-Control"] == "no-store"
 
 
-def test_the_deploy_gate_path_is_one_of_them() -> None:
-    # `deploy/aws.sh` curls this exact path for every app and `exit 3`s on a non-200.
-    assert "/api/health" in HEALTH_PATHS
+def test_the_health_paths_are_pinned_by_literal() -> None:
+    """Pinned here as literals, because several tests are parametrized over this tuple.
+
+    A test parametrized over the constant it guards shrinks silently when the constant
+    shrinks: dropping `/api/health` from `HEALTH_PATHS` removes a case from
+    `test_both_health_paths_answer_200...` and from `test_classify_names_the_health_paths`
+    without failing either. This test is what fails instead. `deploy/aws.sh` curls
+    `/api/health` for every app and `exit 3`s on a non-200, which then re-deploys every AWS
+    app on every later commit -- the cost of losing that path quietly is not local.
+    """
+    assert HEALTH_PATHS == ("/healthz", "/api/health")
 
 
 def test_an_unready_snapshot_answers_503_on_both_paths() -> None:
