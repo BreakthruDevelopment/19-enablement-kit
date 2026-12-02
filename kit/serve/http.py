@@ -33,7 +33,9 @@ repo that unauthenticated strangers reach:
    another thread's object could land between them: measured at 16 threads, 408 of 6400
    lines came out as two concatenated objects, and 540 extra empty lines came with them.
    Since the whole point of the fixed key set is that something downstream can parse these,
-   `_emit` writes `line + "\n"` in one call while holding a lock, and flushes inside it.
+   `_emit` writes `line + "\n"` in one call while holding a lock. It is the **lock** that
+   carries this; the single write and the flush's placement are defence in depth, and both
+   survive being undone -- see `_emit`.
 
 `Server:` is pinned to a fixed token: the stdlib default names the Python version, which is
 free reconnaissance and no use to anyone else.
@@ -136,8 +138,9 @@ _ERROR_TOKENS: Final = {
     HTTPStatus.SERVICE_UNAVAILABLE: "unready",
 }
 
-# One lock for both line shapes, because they share one stream. Held across the write and
-# the flush: a flush of a half-written line is the same defect as two writes.
+# One lock for both line shapes, because they share one stream. It is the *write* the lock
+# has to cover; the flush sits inside it only because that is tidier, and moving it out is a
+# mutation that survives -- see `_emit`.
 _WRITE_LOCK: Final = threading.Lock()
 
 
@@ -147,8 +150,28 @@ def _emit(line: str, stream: TextIO | None) -> None:
     `print(line, file=..., flush=True)` is three operations -- the object, the newline, the
     flush -- and under `PYTHONUNBUFFERED=1` each reaches the stream on its own. Two handler
     threads logging at once therefore produce `{...}{...}` on one line and an empty line
-    after it, which is not a JSON line and not what `AGENTS.md` asks for. The newline is
-    part of the string here, and the lock makes the pair indivisible.
+    after it, which is not a JSON line and not what `AGENTS.md` asks for.
+
+    **One thing carries that: the lock.** It serializes this thread's writes against the
+    others', which matters because a stream is free to hand the bytes over in pieces --
+    `_SplittingStream` in the tests makes exactly that falsifiable, and removing the lock
+    while keeping the single write turns it red.
+
+    The other two are not load-bearing, and saying so is the point of this paragraph:
+
+    * the newline being **part of the string**, so there is one `write` where `print` had
+      two, is defence in depth. Measured: with the lock in place, restoring
+      `print(line, file=target, flush=True)` -- two writes and a flush, inside the lock --
+      passes all 119 tests in `test_serve.py`. It is kept because it does not depend on the
+      lock being correct, not because anything today catches its absence;
+    * the `flush` sitting inside the lock is tidiness. Moving it out is a surviving
+      mutation (measured: the whole serve suite still passes), because the serialized write
+      means the buffer only ever holds whole lines.
+
+    Both of those were claimed as load-bearing by earlier comments here -- the flush by the
+    one #46 flagged, the single write by the paragraph that replaced it, caught in the
+    review of #47. An edit that touches either has not broken anything; an edit that
+    touches the lock has. (`19-enablement-kit#46`, finding 3.)
     """
     target = sys.stderr if stream is None else stream
     with _WRITE_LOCK:
@@ -281,17 +304,64 @@ class HealthHandler(BaseHTTPRequestHandler):
         its presence is the whole of what is knowable. So: any `Transfer-Encoding` at all, and
         any `Content-Length` that is not exactly zero -- unparseable included, since those
         most need the connection gone.
+
+        **A repeated `Content-Length` counts as a body on the strength of being repeated.**
+        `headers.get` returns only the *first* of a repeated header, so
+
+            GET /healthz HTTP/1.1
+            Content-Length: 0
+            Content-Length: 4
+
+            XXXX
+
+        read as a declared length of zero: answered 200 with no close, `XXXX` left in the
+        socket, and the following `GET /healthz` on that connection answered 405 -- N1's
+        symptom exactly, and on `/api/health` what `exit 3`s the deploy. Measured at
+        `f8efbb2`: two bodies came back, the second a 405. It is order-dependent, which is
+        why reading one value cannot be the test -- `4` then `0` already closed. `get_all` is
+        how the presence rule above sees all of them.
+
+        RFC 7230 draws a line this code deliberately does not. §3.3.3 item 4 makes
+        *differing* repeated lengths an unrecoverable error, which a server answers 400 and
+        closes; §3.3.2 lets a repetition of the *same* value be either rejected as invalid
+        or collapsed to one field. Telling the two cases apart means comparing the values,
+        and not interpreting them is the whole of this method -- so closing covers both
+        without the comparison.
+
+        **What this server actually answers is 200 and a close, in both cases, and that is
+        neither of the answers either section names.** It does the close half of §3.3.3's
+        requirement and not the 400; it neither rejects nor collapses in §3.3.2's. It is
+        conformant by a third route instead: a server may close any connection at any time
+        (§6.1, §6.3), and once it does, the framing ambiguity cannot reach a following
+        request -- which is the only harm here, since the body bytes are never read or
+        interpreted. The 200 is honest on its own terms: the health route's answer does not
+        depend on the body, so the status is not in doubt even when the framing is.
+
+        (Two earlier drafts of this paragraph overstated that. The first cited §3.3.3 for
+        both cases and called closing "required" throughout; the second fixed the sections
+        but still implied this server gives one of the answers they name. Both were caught
+        in review of #47 -- the same overclaiming-comment class as finding 3 of this very
+        PR, twice, one level down.)
+
+        (`19-enablement-kit#46` recorded this against `POST /healthz`, which does not in
+        fact reproduce it: a POST is answered 405, and a status at or above 400 closes the
+        connection whatever this method returns. The shape has to be a method the health
+        route answers 200, so a GET.)
         """
         headers = getattr(self, "headers", None)
         if headers is None:
             return False
         if headers.get("Transfer-Encoding") is not None:
             return True
-        raw = headers.get("Content-Length")
-        if raw is None:
+        # `get_all`, not `get`: see the repeated-header paragraph above. Returns `None` when
+        # the header is absent, so the falsy check covers both that and an empty list.
+        lengths = headers.get_all("Content-Length")
+        if not lengths:
             return False
+        if len(lengths) > 1:
+            return True
         try:
-            return int(raw.strip()) != 0
+            return int(lengths[0].strip()) != 0
         except ValueError:
             return True
 

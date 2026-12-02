@@ -953,6 +953,65 @@ def test_a_zero_content_length_is_not_a_body(
     assert len(responses) == 2, "a zero-length body should not close the connection"
 
 
+@pytest.mark.parametrize(
+    ("framing", "label"),
+    [
+        (b"Content-Length: 0\r\nContent-Length: 4", "zero first, which `get` believed"),
+        (b"Content-Length: 4\r\nContent-Length: 0", "four first, which already closed"),
+        (b"Content-Length: 0\r\nContent-Length: abc", "zero first, then an unparseable one"),
+    ],
+)
+def test_a_repeated_content_length_does_not_desync_the_next_request(
+    served: tuple[int, HealthSnapshot], framing: bytes, label: str
+) -> None:
+    """`headers.get` returns the first of a repeated header, so the zero-first order lied.
+
+    Measured at `f8efbb2`, before the `get_all` fix: `Content-Length: 0` then
+    `Content-Length: 4` with four body bytes was answered 200 with no close, and the
+    following `GET /healthz` on the same socket answered 405 -- two bodies where one was
+    due. The other order already closed, which is exactly why reading a single value
+    cannot be the test: the defect is order-dependent and the presence rule is not.
+
+    A GET, not the `POST /healthz` the issue recorded: a POST is answered 405, and any
+    status at or above 400 closes regardless, so a POST cannot show this.
+    """
+    port, _ = served
+    received = _exchange_two_bytes(
+        port,
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\n" + framing + b"\r\n\r\nXXXX",
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    assert b"200" in received.split(b"\r\n")[0], f"{label}: {received[:80]!r}"
+    assert b"close" in received.lower(), f"{label} did not close: {received!r}"
+    assert _bodies(received) == 1, f"{label} let a second answer through: {received!r}"
+    assert b"method_not_allowed" not in received, f"{label} desynced: {received!r}"
+
+
+def test_two_identical_zero_content_lengths_still_close(
+    served: tuple[int, HealthSnapshot],
+) -> None:
+    """The deliberate edge of the presence rule, stated so an edit does not relax it.
+
+    RFC 7230 §3.3.2 permits a recipient to collapse a repeated `Content-Length` whose
+    values all agree -- differing values are §3.3.3's unrecoverable error instead -- so
+    `0` twice could be read as declaring no body and the connection reused. This server
+    does not read it that way: repetition alone counts as a framing header, because
+    deciding which repetition is benign means interpreting the values, and not
+    interpreting them is the whole of `_declared_a_body`. It answers 200 and closes, which
+    is neither of §3.3.2's two answers but is permitted anyway, a server being free to
+    close at any time; `_declared_a_body`'s docstring has the long version. Contrast
+    `test_a_zero_content_length_is_not_a_body`, where a single zero does reuse.
+    """
+    port, _ = served
+    responses = _exchange_two(
+        port,
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+        b"GET /api/health HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    assert len(responses) == 1, f"a repeated length should close: {len(responses)}"
+    assert b"200" in responses[0].split(b"\r\n")[0]
+
+
 def test_a_bodyless_keep_alive_connection_is_still_reused(
     served: tuple[int, HealthSnapshot],
 ) -> None:
@@ -976,15 +1035,30 @@ def test_an_error_closes_instead_of_answering_again_and_again(
 
     The stdlib sends one and hangs up. Unbounded responses per connection is a log and
     bandwidth amplifier, however small each one is.
+
+    **The over-long line is second on purpose.** Sent first it proves nothing about the
+    error path: `handle()` sets `close_connection = True` before it has read anything, so
+    a connection whose *first* request is the 1 MB line closes whether or not `_respond`
+    closes on an error. Measured with the error-close removed from `_respond`, at the
+    shape this test used to have: one 414 and a close, identical to the fixed code. An
+    ordinary keep-alive request first puts the connection in the state the amplification
+    needs, and the same mutation then draws repeated 414s and a trailing 400 down the one
+    connection -- the defect this test is named for, and now the reason it fails without
+    the fix. (`19-enablement-kit#46`, finding 2 -- the "tests that cannot fail" class,
+    found by mutation rather than by reading.)
     """
     port, _ = served
     responses = _exchange_two(
         port,
-        b"GET /" + b"a" * 1_000_000 + b" HTTP/1.1\r\nHost: x\r\n\r\n",
         b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
+        b"GET /" + b"a" * 1_000_000 + b" HTTP/1.1\r\nHost: x\r\n\r\n",
     )
-    assert len(responses) == 1, f"expected one 414 and a close, got {len(responses)}"
-    assert b"414" in responses[0].split(b"\r\n")[0]
+    assert len(responses) == 2, f"expected a 200 then one 414 and a close, got {len(responses)}"
+    assert b"200" in responses[0].split(b"\r\n")[0], f"the keep-alive GET: {responses[0][:60]!r}"
+    assert b"414" in responses[1].split(b"\r\n")[0], f"the over-long line: {responses[1][:60]!r}"
+    assert b"close" in responses[1].lower(), "the 414 must hang up"
+    # Counted from the bytes too: a 400 with no status line does not survive the split.
+    assert _bodies(b"".join(responses)) == 2, f"more than one answer to the 414: {responses!r}"
 
 
 def test_a_head_refusal_carries_no_body(served: tuple[int, HealthSnapshot]) -> None:
@@ -1154,10 +1228,19 @@ def test_concurrent_log_writes_stay_one_line_each_when_unbuffered() -> None:
     `-u` is the test's half of the Dockerfile's `PYTHONUNBUFFERED=1`: it is the unbuffered
     stream that makes the race visible, because each write reaches stderr on its own
     instead of being coalesced in a buffer. `-P` keeps the checkout off `sys.path`, so this
-    runs the installed package. Measured against the `print()` version this replaces: 408
-    of 6400 lines were two concatenated objects and 540 spurious empty lines came with
-    them, so the exact-count assertion below is what catches a regression -- a parse loop
-    alone would not notice the empty ones.
+    runs the installed package.
+
+    **The `json.loads` loop is what catches the defect; the line count does not.** An
+    earlier version of this docstring credited the exact-count assertion, and that was
+    measured wrong. Re-measured against the `print()` version this replaces, three runs at
+    16 threads x 100 lines: the total came to exactly 1600 lines every time, because each
+    pair of concatenated objects loses one line and the stray newline after it adds one
+    back -- they cancel exactly, so `len(lines) == expected` passes under the defect. What
+    failed was the parse loop, on 365, 384 and 487 lines respectively; the 204-276 empty
+    segments are caught by it too, since `json.loads("")` raises like any other
+    non-object. So the count assertion is a cheap cross-check that stands or falls with
+    nothing in particular, and trimming "the redundant parse loop" on the old comment's
+    authority would have left this test unable to fail. (`19-enablement-kit#46`, finding 3.)
     """
     expected = _CONCURRENT_THREADS * _CONCURRENT_LINES
     source = _CONCURRENT_SOURCE.replace("LINES", str(_CONCURRENT_LINES)).replace(
@@ -1173,12 +1256,16 @@ def test_concurrent_log_writes_stay_one_line_each_when_unbuffered() -> None:
     assert finished.stdout == "", f"the log wrote to stdout: {finished.stdout!r}"
     segments = finished.stderr.split("\n")
     # One trailing empty segment is the last line's own newline. Any other empty segment is
-    # a newline that arrived on its own, which is the second half of the defect.
+    # a newline that arrived on its own, which is the second half of the defect -- caught
+    # below by `json.loads`, not by the count, which the measurement above shows is blind
+    # to it.
     assert segments[-1] == "", "stderr did not end with a newline"
     lines = segments[:-1]
     assert len(lines) == expected, f"expected {expected} whole lines, got {len(lines)}"
     for line in lines:
-        parsed = json.loads(line)  # raises on two concatenated objects, which is the point
+        # The load-bearing assertion: raises on two concatenated objects and on the empty
+        # segments that come with them. Do not trim it as redundant with the count above.
+        parsed = json.loads(line)
         assert set(parsed) in (set(LOG_FIELDS), set(LIFECYCLE_FIELDS))
 
 
