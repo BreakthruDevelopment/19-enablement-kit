@@ -993,10 +993,11 @@ def test_two_identical_zero_content_lengths_still_close(
     """The deliberate edge of the presence rule, stated so an edit does not relax it.
 
     RFC 7230 §3.3.3 permits a recipient to collapse a repeated `Content-Length` whose
-    values all agree, so `0` twice could be read as declaring no body and the connection
-    reused. This server does not read it that way: repetition alone counts as a framing
-    header, because deciding which repetition is benign means interpreting the values,
-    and not interpreting them is the whole of `_declared_a_body`. Contrast
+    values all agree (§3.3.2; differing values are the unrecoverable error of §3.3.3), so
+    `0` twice could be read as declaring no body and the connection reused. This server
+    does not read it that way: repetition alone counts as a framing header, because
+    deciding which repetition is benign means interpreting the values, and not
+    interpreting them is the whole of `_declared_a_body`. Contrast
     `test_a_zero_content_length_is_not_a_body`, where a single zero does reuse.
     """
     port, _ = served

@@ -33,8 +33,9 @@ repo that unauthenticated strangers reach:
    another thread's object could land between them: measured at 16 threads, 408 of 6400
    lines came out as two concatenated objects, and 540 extra empty lines came with them.
    Since the whole point of the fixed key set is that something downstream can parse these,
-   `_emit` writes `line + "\n"` in one call while holding a lock. The flush is inside the
-   lock too, but that placement is tidiness rather than correctness -- see `_emit`.
+   `_emit` writes `line + "\n"` in one call while holding a lock. It is the **lock** that
+   carries this; the single write and the flush's placement are defence in depth, and both
+   survive being undone -- see `_emit`.
 
 `Server:` is pinned to a fixed token: the stdlib default names the Python version, which is
 free reconnaissance and no use to anyone else.
@@ -151,17 +152,26 @@ def _emit(line: str, stream: TextIO | None) -> None:
     threads logging at once therefore produce `{...}{...}` on one line and an empty line
     after it, which is not a JSON line and not what `AGENTS.md` asks for.
 
-    Two things carry that, and a third does not:
+    **One thing carries that: the lock.** It serializes this thread's writes against the
+    others', which matters because a stream is free to hand the bytes over in pieces --
+    `_SplittingStream` in the tests makes exactly that falsifiable, and removing the lock
+    while keeping the single write turns it red.
 
-    * the newline is **part of the string**, so there is one `write` where `print` had two;
-    * the **lock** serializes that write against the other threads', which matters because
-      a stream is free to hand the bytes over in pieces (`_SplittingStream` in the tests
-      makes exactly that falsifiable);
-    * the `flush` is inside the lock for tidiness, **not** for correctness. Moving it out
-      is a surviving mutation: measured, the two lock tests still pass with it outside,
-      because the serialized write means the buffer only ever holds whole lines. An
-      earlier docstring implied the placement was load-bearing; it is not, and an edit
-      that moves it has not broken anything. (`19-enablement-kit#46`, finding 3.)
+    The other two are not load-bearing, and saying so is the point of this paragraph:
+
+    * the newline being **part of the string**, so there is one `write` where `print` had
+      two, is defence in depth. Measured: with the lock in place, restoring
+      `print(line, file=target, flush=True)` -- two writes and a flush, inside the lock --
+      passes all 119 tests in `test_serve.py`. It is kept because it does not depend on the
+      lock being correct, not because anything today catches its absence;
+    * the `flush` sitting inside the lock is tidiness. Moving it out is a surviving
+      mutation (measured: the whole serve suite still passes), because the serialized write
+      means the buffer only ever holds whole lines.
+
+    Both of those were claimed as load-bearing by earlier comments here -- the flush by the
+    one #46 flagged, the single write by the paragraph that replaced it, caught in the
+    review of #47. An edit that touches either has not broken anything; an edit that
+    touches the lock has. (`19-enablement-kit#46`, finding 3.)
     """
     target = sys.stderr if stream is None else stream
     with _WRITE_LOCK:
@@ -308,9 +318,18 @@ class HealthHandler(BaseHTTPRequestHandler):
         socket, and the following `GET /healthz` on that connection answered 405 -- N1's
         symptom exactly, and on `/api/health` what `exit 3`s the deploy. Measured at
         `f8efbb2`: two bodies came back, the second a 405. It is order-dependent, which is
-        why reading one value cannot be the test -- `4` then `0` already closed. RFC 7230
-        §3.3.3 requires a recipient to treat a repeated `Content-Length` as unrecoverable,
-        and `get_all` is how the presence rule above sees all of them.
+        why reading one value cannot be the test -- `4` then `0` already closed. `get_all` is
+        how the presence rule above sees all of them.
+
+        RFC 7230 draws a line this code deliberately does not: §3.3.3 makes *differing*
+        repeated lengths an unrecoverable error a recipient MUST treat as such, while
+        §3.3.2 lets one that repeats the *same* value be either rejected or collapsed to a
+        single field. Closing covers both without having to tell them apart -- which is the
+        point, since telling them apart means comparing the values, and not interpreting
+        them is the whole of this method. So: required in the differing case, and one of the
+        two permitted answers in the agreeing case. (An earlier draft of this paragraph
+        cited §3.3.3 for both and called closing "required" throughout; it is not, and the
+        review of #47 caught that -- which is finding 3 of this very PR one level down.)
 
         (`19-enablement-kit#46` recorded this against `POST /healthz`, which does not in
         fact reproduce it: a POST is answered 405, and a status at or above 400 closes the
