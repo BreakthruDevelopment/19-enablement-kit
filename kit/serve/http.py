@@ -321,15 +321,27 @@ class HealthHandler(BaseHTTPRequestHandler):
         why reading one value cannot be the test -- `4` then `0` already closed. `get_all` is
         how the presence rule above sees all of them.
 
-        RFC 7230 draws a line this code deliberately does not: §3.3.3 makes *differing*
-        repeated lengths an unrecoverable error a recipient MUST treat as such, while
-        §3.3.2 lets one that repeats the *same* value be either rejected or collapsed to a
-        single field. Closing covers both without having to tell them apart -- which is the
-        point, since telling them apart means comparing the values, and not interpreting
-        them is the whole of this method. So: required in the differing case, and one of the
-        two permitted answers in the agreeing case. (An earlier draft of this paragraph
-        cited §3.3.3 for both and called closing "required" throughout; it is not, and the
-        review of #47 caught that -- which is finding 3 of this very PR one level down.)
+        RFC 7230 draws a line this code deliberately does not. §3.3.3 item 4 makes
+        *differing* repeated lengths an unrecoverable error, which a server answers 400 and
+        closes; §3.3.2 lets a repetition of the *same* value be either rejected as invalid
+        or collapsed to one field. Telling the two cases apart means comparing the values,
+        and not interpreting them is the whole of this method -- so closing covers both
+        without the comparison.
+
+        **What this server actually answers is 200 and a close, in both cases, and that is
+        neither of the answers either section names.** It does the close half of §3.3.3's
+        requirement and not the 400; it neither rejects nor collapses in §3.3.2's. It is
+        conformant by a third route instead: a server may close any connection at any time
+        (§6.1, §6.3), and once it does, the framing ambiguity cannot reach a following
+        request -- which is the only harm here, since the body bytes are never read or
+        interpreted. The 200 is honest on its own terms: the health route's answer does not
+        depend on the body, so the status is not in doubt even when the framing is.
+
+        (Two earlier drafts of this paragraph overstated that. The first cited §3.3.3 for
+        both cases and called closing "required" throughout; the second fixed the sections
+        but still implied this server gives one of the answers they name. Both were caught
+        in review of #47 -- the same overclaiming-comment class as finding 3 of this very
+        PR, twice, one level down.)
 
         (`19-enablement-kit#46` recorded this against `POST /healthz`, which does not in
         fact reproduce it: a POST is answered 405, and a status at or above 400 closes the
