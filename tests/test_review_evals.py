@@ -812,6 +812,25 @@ def test_a_failing_finding_pass_still_makes_the_run_incomplete() -> None:
         render_report(result)
 
 
+def test_an_incomplete_run_does_not_pay_for_consolidation() -> None:
+    # `run_complete` gates the consolidation *call*, not just the report. A run that already
+    # cannot be posted must not spend a fifth model call ranking findings nobody will see, and a
+    # throttle is exactly when the remaining budget is worth keeping.
+    #
+    # The recorded set has to be non-empty for this to test anything: the gate is
+    # `if recorded and run_complete`, so failing the only pass that found something would leave
+    # consolidation unasked either way and the test could not fail.
+    providers, made = scripted(
+        correctness=reply([finding(EQ_QUOTE, "COR-1")]),
+        security=Throttled("ThrottlingException"),
+    )
+    result = run(demo_diff(), providers)
+    assert not result.complete
+    assert [r.finding.criterion_id for r in result.recorded] == ["COR-1"]
+    assert made[PassName.CONSOLIDATION].requests == []
+    assert not any(p.name is PassName.CONSOLIDATION for p in result.passes)
+
+
 def test_two_concurrent_passes_cannot_spend_one_turn_twice() -> None:
     # App 17 checks a budget before a call and spends it after, and says a coordinator that needs
     # a hard cap must limit how many calls run at once. The correctness and security passes run
