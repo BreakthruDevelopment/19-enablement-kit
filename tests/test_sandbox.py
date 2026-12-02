@@ -779,8 +779,8 @@ def test_the_open_refuses_a_final_component_swapped_for_a_symlink(
     # still resolved, so the root allowlist is doing its real work and the link's target is inside
     # the root -- nothing but the flag on the open can refuse it.
     root = _tree(tmp_path / "repo")
-    (root / "src" / "Secrets.java").write_text("class Secrets {}\n")
-    (root / "swapped").symlink_to(root / "src" / "Secrets.java")
+    (root / "src" / "Ledger.java").write_text("class Ledger {}\n")
+    (root / "swapped").symlink_to(root / "src" / "Ledger.java")
 
     def resolve_all_but_the_name(path: Path | str) -> Path:
         asked = Path(path)
@@ -793,6 +793,12 @@ def test_the_open_refuses_a_final_component_swapped_for_a_symlink(
     assert caught.value.code is ErrorCode.READ_FAILED
     assert box.usage == Usage(files_read=0, bytes_read=0)
     assert ErrorCode.READ_FAILED in {refusal.code for refusal in box.refusals}
+    # The control, so this cannot pass for the wrong reason: `READ_FAILED` is the code for *any*
+    # failed open -- an `EACCES` lands there too -- and `_refuse` raises `from None`, so there is
+    # no errno left to assert on. Reading the link's target under the same monkeypatched
+    # resolution must still succeed, which pins the refusal above to the flag on the open rather
+    # than to a resolution the patch happened to break.
+    assert box.read_text(root / "src" / "Ledger.java") == "class Ledger {}\n"
 
 
 # -- third review: the walk must finish, and a write must be whole ----------------------------
