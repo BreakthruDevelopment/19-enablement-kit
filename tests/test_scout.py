@@ -1022,12 +1022,13 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     probe = "zzPROBE4471zz"
     try:
         result = scout(SAMPLE, Scripted(brief_reply(data)))
-        # A positive control for the `off_scout` assertion below. That assertion checks the
-        # stream is *empty*, which an edit detaching the handler, raising the root level or
-        # widening the filter would satisfy for free -- structurally the same shape as the
-        # `startswith("{")` filter this test used to carry. Review of #51 measured that:
-        # deleting `root.addHandler(stray)` left 93 passed. One line off a logger the filter
-        # keeps proves the net is still up, so the assertion is an equality, not an emptiness.
+        # A positive control for the `off_scout` assertion below, which is why that assertion
+        # is an equality rather than a check for emptiness. Emptiness would have been
+        # satisfied for free by any edit detaching the handler, raising the root level or
+        # widening the filter -- structurally the same shape as the `startswith("{")` filter
+        # this test used to carry. Review of #51 measured exactly that: deleting
+        # `root.addHandler(stray)` left 93 passed. This line, off a logger the filter keeps,
+        # is what proves the net was still up when the stream came back without a leak in it.
         logging.getLogger("tests.probe").info(probe)
     finally:
         scout_log.removeHandler(handler)
