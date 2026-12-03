@@ -529,9 +529,31 @@ def test_handle_error_writes_one_aborted_line_and_nothing_else(
 
 
 def test_log_error_writes_nothing(capsys: pytest.CaptureFixture[str]) -> None:
-    """Kept alongside the `log_message` override: the stdlib's also formats the request."""
+    """Kept alongside the `log_message` override: the stdlib's also formats the request.
+
+    The two identity checks below say an override exists; they do not say what it does, and
+    `is not` is satisfied by an override that writes the request verbatim. Mutation testing
+    found exactly that: replacing either body with `sys.stderr.write(format % args)` left all
+    119 tests in this file green, and replacing `log_error`'s body with `raise` did too --
+    nothing in the suite ever called it. So call both here, with a nonce in the request
+    position, and observe the streams.
+
+    `log_error` is the backstop behind the `send_error` override: in CPython 3.12 the stdlib's
+    `send_error` passes a request-derived message ("Unsupported method ('<raw>')") to
+    `log_error`, so if that override is ever narrowed this one is what stops the leak.
+    """
     assert HealthHandler.log_error is not BaseHTTPRequestHandler.log_error
     assert HealthHandler.log_message is not BaseHTTPRequestHandler.log_message
+    # `__new__`: the base class handles a whole request inside `__init__`, so a real instance
+    # would need a socket. These two methods touch no instance state.
+    handler = HealthHandler.__new__(HealthHandler)
+    requestline = f"GET /{JUNK} HTTP/1.1"
+    handler.log_error('"%s" %s %s', requestline, 400, "-")
+    handler.log_message('"%s" %s %s', requestline, 404, "-")
+    captured = capsys.readouterr()
+    assert captured.err == "", f"log_error or log_message wrote to stderr: {captured.err!r}"
+    assert captured.out == "", f"log_error or log_message wrote to stdout: {captured.out!r}"
+    assert JUNK not in captured.err + captured.out
 
 
 @pytest.mark.parametrize(

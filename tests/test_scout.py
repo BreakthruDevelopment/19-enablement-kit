@@ -997,21 +997,30 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     stream = io.StringIO()
     handler = logging.StreamHandler(stream)
     handler.setFormatter(logging.Formatter("%(message)s"))
-    root = logging.getLogger()
-    previous = root.level
-    root.addHandler(handler)
-    root.setLevel(logging.DEBUG)
+    # The `kit.scout` logger, not the root: every line *this* logger emits must be JSON, and
+    # capturing root would also collect prose from libraries that say nothing about this
+    # property. Both `kit/scout/verify.py` and `kit/scout/pipeline.py` log under this name.
+    scout_log = logging.getLogger("kit.scout")
+    previous = scout_log.level
+    scout_log.addHandler(handler)
+    scout_log.setLevel(logging.DEBUG)
     try:
         result = scout(SAMPLE, Scripted(brief_reply(data)))
     finally:
-        root.removeHandler(handler)
-        root.setLevel(previous)
+        scout_log.removeHandler(handler)
+        scout_log.setLevel(previous)
 
-    lines = [line for line in stream.getvalue().splitlines() if line.startswith("{")]
-    assert len(lines) >= 2, f"expected a drop line and a done line, got {stream.getvalue()!r}"
+    text = stream.getvalue()
+    # Every line, unfiltered. This read `if line.startswith("{")`, which discarded exactly the
+    # prose lines the test exists to catch -- so the comment "a plain-text log line fails here"
+    # was false, and a `log.warning("dropped finding %d: %s", index, finding.title)` added to
+    # `verify.py` put parsed model output into the stream with the whole suite still green.
+    assert text.strip(), "nothing was logged, so this would pass for free"
+    lines = [line for line in text.splitlines() if line.strip()]
+    assert len(lines) >= 2, f"expected a drop line and a done line, got {text!r}"
     events = []
     for line in lines:
-        body = json.loads(line)  # a plain-text log line fails here
+        body = json.loads(line)  # raises on a prose line, which is the assertion
         extra = sorted(set(body) - set(FIELDS))
         assert not extra, f"key outside the fixed set: {extra}"
         events.append(body["event"])

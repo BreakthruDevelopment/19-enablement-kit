@@ -15,9 +15,15 @@ def test_the_defaults_replay_and_name_the_gateway_command() -> None:
     # Replay is the default everywhere: no app 18, no network, no cost.
     assert config.gateway.live is False
     assert config.contract_path == Path("contracts/p2p-erp.json")
-    assert config.sandbox.max_file_bytes > 0
+    # Pinned by literal, not by `> 0`, and not by the constants themselves. These three are
+    # the Proxy's containment, and `Config.default()` is what `ci` runs on, so the magnitude is
+    # the security property. Raising all three 100x (512 KiB -> 50 MiB, 8 MiB -> 800 MiB,
+    # 2,000 -> 200,000) left the whole suite green before this was pinned: the ordering and
+    # positivity checks below hold at any magnitude.
+    assert config.sandbox.max_file_bytes == 512 * 1024
+    assert config.sandbox.max_run_bytes == 8 * 1024 * 1024
+    assert config.sandbox.max_files == 2_000
     assert config.sandbox.max_run_bytes > config.sandbox.max_file_bytes
-    assert config.sandbox.max_files > 0
 
 
 def test_a_file_overrides_what_it_names_and_nothing_else(tmp_path: Path) -> None:
