@@ -1114,6 +1114,11 @@ def test_the_off_scout_filter_keeps_everything_but_the_stdlib(
     assert _off_scout(record("/usr/lib/python3.12-extra/evil.py"))
 
 
+# The `kit.scout` DEBUG probe's event name. A `log_line` with only `event` set passes the
+# fixed-key check below, so the probe needs no new field.
+SCOUT_DEBUG_PROBE = "tests.scout_debug_probe"
+
+
 def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     # The emitter being right is not enough: the three call sites have to use it. This drives a run
     # that logs a drop and a completion, captures the root logger, and parses every line.
@@ -1206,6 +1211,15 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
         # `root.addHandler(stray)` left 93 passed. This line, off a logger the filter keeps,
         # is what proves the net was still up when the stream came back without a leak in it.
         logging.getLogger(probe_logger).debug(probe)
+        # The same positive control for `scout_log`'s own level, which nothing pinned.
+        # `scout_log.setLevel(logging.DEBUG)` above is the fix #52 asked for, and reverting
+        # just that line to `INFO` left the whole suite green *and* blinded this test to its
+        # own bug class: a logger's own level gates record *creation*, so a `DEBUG` record on
+        # a `kit.scout` logger set to `INFO` never exists and never propagates -- both the
+        # `stream` capture and the root ones go blind at once, which is why the `tests.probe`
+        # line above cannot see it (it pins root's level, not this logger's). Emitted through
+        # `log_line` so it rides the parse below with a key set that is already legal.
+        scout_log.debug("%s", log_line(SCOUT_DEBUG_PROBE))
     finally:
         scout_log.removeHandler(handler)
         scout_log.setLevel(previous)
@@ -1305,6 +1319,10 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
         events.append(body["event"])
     assert "scout.entry_dropped" in events
     assert "scout.done" in events
+    assert SCOUT_DEBUG_PROBE in events, (
+        "the `kit.scout` DEBUG probe never arrived, so this logger's level is unpinned and a "
+        f"sub-INFO leak on it would be invisible: {events}"
+    )
     assert result.dropped
 
 
