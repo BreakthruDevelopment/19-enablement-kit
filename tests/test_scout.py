@@ -1077,6 +1077,15 @@ def test_the_off_scout_filter_keeps_everything_but_the_stdlib(
     assert not _off_scout(record(str(selector_events), name="asyncio"))
     assert not _off_scout(record(kit.__file__, name="kit.scout"))
     assert not _off_scout(record(kit.__file__, name="kit.scout.verify"))
+    # And the name test is exact, so the kit's *other* loggers stay in the net. Widening it to
+    # `startswith("kit")` excludes them, which is a blind spot that shows up only once one of
+    # them logs something -- measured green against every other row here, so this is the only
+    # line that pins it.
+    assert _off_scout(record(kit.__file__, name="kit.core.sandbox")), (
+        "a kit logger that is not `kit.scout` must be kept: only `kit.scout` and its children "
+        "go to the other handler"
+    )
+    assert _off_scout(record(kit.__file__, name="kit.scoutish")), "not a `kit.scout` child"
 
     # The stdlib and site-packages must not be the same tree, or the row above is vacuous.
     assert _PATHS["purelib"] != _PATHS["stdlib"]
@@ -1156,6 +1165,10 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     root.addHandler(stray)
     root.setLevel(logging.DEBUG)
     probe = "zzPROBE4471zz"
+    # Built before any handler is attached: `root.addHandler` and `setLevel` above sit outside
+    # the `try`, so anything raising between them and it would leave a `DEBUG` root logger
+    # attached for every later test in the session.
+    reply = brief_reply(data)
     # A second root capture, this one *unfiltered*. `_off_scout` hangs the keep/drop decision on
     # `record.pathname`, and this property is about content, not origin: review of #53 measured
     # two leaks of the model's own text that the origin clause drops and `main` (`f381e18`, which
@@ -1174,7 +1187,6 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     # lives. So the property is checked the way it is stated: the model's own strings appear
     # nowhere on the root logger, whatever logger, level, or file the line came from. That is
     # origin-independent, so no attribution launders past it.
-    reply = brief_reply(data)
     everything = io.StringIO()
     unfiltered = logging.StreamHandler(everything)
     unfiltered.setFormatter(logging.Formatter("%(name)s %(levelname)s %(message)s"))
@@ -1207,16 +1219,27 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     def needles(value: object) -> list[str]:
         """Every string the model's reply carries that is long enough to be its own.
 
-        8, not 24: review of `3d92043` measured that at 15 or above this misses
+        6, not 24 and not 16: review of `3d92043` measured that at 15 or above this misses
         `data["findings"][1]["files"][0]` -- `"dd/ejb-jar.xml"`, 14 characters, a path the
-        model cited -- and that no length filter at all still passes unmutated, so nothing
-        the kit or its dependencies log collides with the fixture's strings. The floor is
-        here for one reason only: `"order"`, a module name, is a substring of the legitimate
-        `section` value `recommended_order`, so anything under 6 would trip on a line that is
-        doing its job. 6..14 is sound and 8 leaves room.
+        model cited -- and that every threshold from 0 to 24 passes unmutated, so no value in
+        the range is ruled out by a collision that actually happens in this fixture.
+
+        6 is the smallest value that is safe by construction rather than by measurement. Of
+        the 54 strings this fixture supplies, exactly one is a substring of a token the kit
+        legitimately logs: `"order"` (5 characters), `modules[0].name`, inside the `section`
+        value `recommended_order` that `verify.py` passes to `_drop`. No entry of that section
+        is dropped here, so the collision is latent rather than observed -- it is a hazard this
+        floor is set to avoid, not a failure anyone has seen. Every other string under 6
+        (`"dao"`, `"web"`, `"high"`) is a substring of nothing the kit emits; they are excluded
+        only because the floor has to sit somewhere, and lower buys nothing.
+
+        The cost is stated plainly: a model string under 6 characters, laundered onto a stdlib
+        pathname, escapes this net and the filtered one both. That is the four strings above,
+        and `main` caught them only through an origin clause whose absence made it blind to
+        whole-title `debug` leaks instead. Narrower hole, and the one worth having.
         """
         if isinstance(value, str):
-            return [value] if len(value) >= 8 else []
+            return [value] if len(value) >= 6 else []
         if isinstance(value, dict):
             return [n for item in value.values() for n in needles(item)]
         if isinstance(value, list):
@@ -1232,8 +1255,17 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     # `reply.text` directly would not do it -- `json.dumps` escapes the quotes inside
     # `evidence_quote`, so the string a leak would print is not a substring of the payload.
     assert json.loads(reply.text) == data, "the reply the provider returns is not this fixture"
-    assert any(nonce in one for one in model_text), (
-        f"the nonce must be among the strings asserted absent: {model_text}"
+    # `len(nonce)` first, and it is not decoration: `"" in anything` is True, so without it an
+    # empty nonce satisfies the next line for free. This guard was measured during development,
+    # lost in a revert, and the review of `d948798` caught the claim standing in a commit
+    # message with the control green -- `nonce = ""` and `nonce = "z"` both passed.
+    assert len(nonce) >= 8, f"the nonce must be long enough to be its own: {nonce!r}"
+    # Four, not `any`: the appended finding carries the nonce in all four of its text fields,
+    # and `any` was satisfied by one, so stripping it from `files` alone passed. One per field.
+    carries = [one for one in model_text if nonce in one]
+    assert len(carries) == 4, (
+        "every text field of the appended finding must carry the nonce -- title, files, "
+        f"evidence_quote, why_it_matters. Got {carries}"
     )
     captured = everything.getvalue()
     assert f"{probe_logger} DEBUG {probe}\n" in captured, (
