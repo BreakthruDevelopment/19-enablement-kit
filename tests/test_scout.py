@@ -1019,16 +1019,25 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     root_previous = root.level
     root.addHandler(stray)
     root.setLevel(logging.INFO)
+    probe = "zzPROBE4471zz"
     try:
         result = scout(SAMPLE, Scripted(brief_reply(data)))
+        # A positive control for the `off_scout` assertion below. That assertion checks the
+        # stream is *empty*, which an edit detaching the handler, raising the root level or
+        # widening the filter would satisfy for free -- structurally the same shape as the
+        # `startswith("{")` filter this test used to carry. Review of #51 measured that:
+        # deleting `root.addHandler(stray)` left 93 passed. One line off a logger the filter
+        # keeps proves the net is still up, so the assertion is an equality, not an emptiness.
+        logging.getLogger("tests.probe").info(probe)
     finally:
         scout_log.removeHandler(handler)
         scout_log.setLevel(previous)
         root.removeHandler(stray)
         root.setLevel(root_previous)
 
-    assert off_scout.getvalue() == "", (
-        f"the scout logged outside `kit.scout`: {off_scout.getvalue()!r}"
+    assert off_scout.getvalue() == f"tests.probe {probe}\n", (
+        "expected exactly the probe line: a scout run logs nothing outside `kit.scout`, and "
+        f"the probe proves the handler was attached. Got {off_scout.getvalue()!r}"
     )
 
     text = stream.getvalue()
