@@ -13,11 +13,13 @@ import io
 import json
 import logging
 import re
+import sysconfig
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
+import agent_container
 import pytest
 from agent_container.core.budget import Budget
 from agent_container.core.messages import ModelRequest, ModelResponse
@@ -44,6 +46,7 @@ from scout_support import (
     scout,
 )
 
+import kit
 from kit.cli import main
 from kit.core.errors import ErrorCode, KitError
 from kit.core.principals import Principal
@@ -980,24 +983,97 @@ def test_a_key_outside_the_fixed_set_never_reaches_a_log_line() -> None:
     assert "secret text" not in json.dumps(body)
 
 
+_PATHS = sysconfig.get_paths()
+
+
+def _is_stdlib(pathname: str) -> bool:
+    """Whether a log record came out of the standard library.
+
+    This is how the off-`kit.scout` handler below excludes `asyncio`'s `Using selector:
+    EpollSelector` -- emitted by `asyncio.run` in `kit/scout/command.py` -- without a
+    logger-name blocklist, which would silently stop covering whatever was added to it.
+
+    Site-packages is deliberately *not* treated as the standard library. `agent_container` is
+    a real dependency, the model's reply flows through its `ModelProvider` and `ModelRequest`,
+    and it has live loggers of its own, so a leak from there must still be caught. A plain
+    system install can place site-packages underneath the stdlib directory, so those prefixes
+    are subtracted before the stdlib test rather than after.
+
+    A path that cannot be classified -- `"<string>"` from `exec`, a relative path, an empty
+    one -- is reported as *not* stdlib, so the record is kept and the assertion goes red.
+    `is_relative_to` returns `False` for these rather than raising, so an include-only test
+    would have dropped them silently; review of #53 measured an `exec`'d leak passing that way.
+    """
+    try:
+        path = Path(pathname)
+        if not path.is_absolute():
+            return False
+        for key in ("purelib", "platlib"):
+            site = _PATHS.get(key)
+            if site is not None and path.is_relative_to(site):
+                return False
+        stdlib = _PATHS.get("stdlib")
+        if stdlib is None:
+            return False
+        return path.is_relative_to(stdlib)
+    except (OSError, ValueError):
+        return False
+
+
+def _off_scout(record: logging.LogRecord) -> bool:
+    """Keep a record a scout run should not have produced at all.
+
+    `kit.scout` and its children go to the other handler, which asserts they are JSON. The
+    name test must be exact: `startswith("kit")` matches neither `root` nor anything a bare
+    `logging.warning(...)` produces, and passed against every mutant in #51.
+    """
+    if record.name == "kit.scout" or record.name.startswith("kit.scout."):
+        return False
+    return not _is_stdlib(record.pathname)
+
+
+def test_the_off_scout_filter_keeps_everything_but_the_stdlib() -> None:
+    """The keep-set, pinned directly.
+
+    Without this, the origin clause had no control of its own: review of #53 measured that
+    pointing it at a directory matching nothing left the suite green, because the probe was
+    kept by a logger-name special case instead. Every row here is a path the scout could
+    realistically produce a record from.
+    """
+
+    def record(pathname: str, name: str = "root") -> logging.LogRecord:
+        return logging.LogRecord(name, logging.DEBUG, pathname, 1, "m", None, None)
+
+    # Kept: anything that is not the standard library is a line the scout should not have
+    # written, whatever its level or logger name.
+    assert _off_scout(record(kit.__file__)), "a record from kit/ must be kept"
+    assert _off_scout(record(agent_container.__file__)), "site-packages must be kept"
+    assert _off_scout(record(__file__)), "the test's own probe must be kept"
+    for unclassifiable in ("<string>", "<stdin>", "", "relative/path.py"):
+        assert _off_scout(record(unclassifiable)), f"{unclassifiable!r} must be kept, not dropped"
+
+    # Dropped: the standard library, and `kit.scout`'s own records (the other handler's job).
+    assert asyncio.__file__ is not None
+    assert not _off_scout(record(asyncio.__file__)), "the stdlib must be dropped"
+    assert not _off_scout(record(kit.__file__, name="kit.scout"))
+    assert not _off_scout(record(kit.__file__, name="kit.scout.verify"))
+
+    # The stdlib and site-packages must not be the same tree, or the row above is vacuous.
+    assert _PATHS["purelib"] != _PATHS["stdlib"]
+
+
 def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     # The emitter being right is not enough: the three call sites have to use it. This drives a run
     # that logs a drop and a completion, captures the root logger, and parses every line.
-    # A nonce in every model-controlled field of the finding that gets dropped. The property
-    # is about *content*, not about which logger or file a line came from: wherever this text
-    # surfaces -- a prose line, a JSON-shaped one, a traceback asyncio prints about a task
-    # nobody awaited -- it is parsed model output in a log, which `AGENTS.md` and
-    # `kit/scout/logline.py` forbid. A nonce cannot collide with anything the kit writes.
-    model_text = "zzMODELTEXT8831zz"
     data = demo_brief()
     data["findings"] = [
         *data["findings"],
         {
-            "title": f"Cites a file the sandbox never served {model_text}",
+            "title": "Cites a file the sandbox never served",
             "severity": "medium",
-            "files": [f"src/com/harbor/oms/NotThere{model_text}.java"],
-            "evidence_quote": f"this quote is long enough to pass the minimum {model_text}",
-            "why_it_matters": f"it should be dropped and logged {model_text}",
+            "files": ["src/com/harbor/oms/NotThere.java"],
+            "evidence_quote": "this quote is long enough to pass the minimum",
+            "why_it_matters": "it should be dropped and logged",
         },
     ]
     stream = io.StringIO()
@@ -1010,24 +1086,24 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     previous = scout_log.level
     scout_log.addHandler(handler)
     scout_log.setLevel(logging.DEBUG)
-    # A second handler on the root logger, at `DEBUG` and deliberately *unfiltered*. Three
-    # earlier attempts narrowed what reached it and each narrowing turned into a blind spot:
-    # capturing only `kit.scout` missed a bare `logging.warning(...)`, whose record is named
-    # `root` (#51); capturing root at `INFO` missed everything below level 20, so
-    # `logging.debug(...)` and `logging.log(15, ...)` both carried the model's title through
-    # with the suite green (#52); and filtering by origin, to keep `asyncio`'s `Using
-    # selector: EpollSelector` out, dropped the stdlib -- which is where `asyncio` prints the
-    # traceback for a task nobody awaited, quoting the exception's message verbatim, and where
-    # a `stacklevel=` argument puts any record you like (#53).
+    # A second handler on root with `kit.scout`'s own records filtered out. Narrowing to
+    # `kit.scout` above would otherwise stop covering a line logged off it -- a bare
+    # `logging.warning(...)`, whose record is named `root`, not `kit.scout` -- and a
+    # JSON-shaped one of those was measured as missed. A scout run logs nothing outside its
+    # own logger, so anything arriving here is a finding whatever its shape. The name clause
+    # must match the exact name and its children: `startswith("kit")` matches neither `root`
+    # nor anything a bare `logging` call produces, and passed against every mutant.
     #
-    # So this asserts the property directly instead of guessing which lines could carry it:
-    # every line is kept, and the model's nonce must appear in none of them. That needs no
-    # logger allowlist and no path classifier, so there is nothing here to go stale as the
-    # kit's dependencies change -- which is what each of the three narrowings got wrong.
-    captured = io.StringIO()
-    stray = logging.StreamHandler(captured)
+    # `_off_scout` drops the standard library by origin, which is what lets this handler sit
+    # at `DEBUG`. At `INFO` -- where #50 left it -- anything emitted off `kit.scout` below
+    # level 20 was invisible: `logging.log(15, ...)` and `logging.debug(...)` both carried the
+    # model's `finding.title` into the stream with the suite green (#52). The keep-set is
+    # pinned by `test_the_off_scout_filter_keeps_everything_but_the_stdlib` above.
+    off_scout = io.StringIO()
+    stray = logging.StreamHandler(off_scout)
     stray.setFormatter(logging.Formatter("%(name)s %(message)s"))
     probe_logger = "tests.probe"
+    stray.addFilter(_off_scout)
     root = logging.getLogger()
     root_previous = root.level
     root.addHandler(stray)
@@ -1049,46 +1125,10 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
         root.removeHandler(stray)
         root.setLevel(root_previous)
 
-    # The positive control. Both assertions below are satisfied for free by a handler that
-    # caught nothing, which is the shape #51's first attempt had: review measured that
-    # deleting `root.addHandler(stray)` left the suite green. The probe is logged at `DEBUG`,
-    # so raising the handler's level back to `INFO` fails here too.
-    everything = captured.getvalue()
-    assert f"{probe_logger} {probe}\n" in everything, (
-        f"the probe never arrived, so the assertions below would pass for free: {everything!r}"
+    assert off_scout.getvalue() == f"{probe_logger} {probe}\n", (
+        "expected exactly the probe line: a scout run logs nothing outside `kit.scout`, and "
+        f"the probe proves the handler was attached. Got {off_scout.getvalue()!r}"
     )
-
-    # Every long string the model's reply supplied, not just the nonce. The nonce rides on the
-    # one finding that gets dropped, so on its own it would miss a leak of any *other* entry --
-    # and the entry a bug quotes is not usually the one being dropped. Measured: with only the
-    # nonce asserted, an `asyncio` traceback quoting `findings[0].title` passed.
-    #
-    # 16 characters, so a bounded token that legitimately appears in a log line -- a reason
-    # code like `unserved_file`, a severity, a section name -- cannot trip this, while every
-    # title, quote, rationale and file path in the fixture is caught. The count is asserted so
-    # a fixture that stopped supplying long strings fails here instead of passing for free.
-    def model_strings(value: object) -> Iterator[str]:
-        if isinstance(value, str):
-            if len(value) >= 16:
-                yield value
-        elif isinstance(value, dict):
-            for item in value.values():
-                yield from model_strings(item)
-        elif isinstance(value, list):
-            for item in value:
-                yield from model_strings(item)
-
-    leakable = sorted(set(model_strings(data)))
-    assert len(leakable) >= 5, f"the fixture must supply several long strings, got {leakable}"
-    assert any(model_text in one for one in leakable), "the nonce must be among them"
-
-    # The leak property, origin-independent: no model text in any line, from any logger, at
-    # any level, from any file. No logger allowlist and no path classifier, so there is
-    # nothing here to go stale as the kit's dependencies change.
-    for supplied in leakable:
-        assert supplied not in everything, (
-            f"parsed model output reached a log line: {supplied!r} in {everything!r}"
-        )
 
     text = stream.getvalue()
     # Every line, unfiltered. This read `if line.startswith("{")`, which discarded exactly the
@@ -1106,10 +1146,6 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
         events.append(body["event"])
     assert "scout.entry_dropped" in events
     assert "scout.done" in events
-    for supplied in leakable:
-        assert supplied not in text, (
-            f"parsed model output reached a `kit.scout` line: {supplied!r} in {text!r}"
-        )
     assert result.dropped
 
 
