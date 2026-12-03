@@ -997,21 +997,61 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     stream = io.StringIO()
     handler = logging.StreamHandler(stream)
     handler.setFormatter(logging.Formatter("%(message)s"))
+    # The `kit.scout` logger, not the root: every line *this* logger emits must be JSON, and
+    # capturing root would also collect prose from libraries that say nothing about this
+    # property. Both `kit/scout/verify.py` and `kit/scout/pipeline.py` log under this name.
+    scout_log = logging.getLogger("kit.scout")
+    previous = scout_log.level
+    scout_log.addHandler(handler)
+    scout_log.setLevel(logging.DEBUG)
+    # A second handler on root with `kit.scout`'s own records filtered out. Narrowing to
+    # `kit.scout` above would otherwise stop covering a line logged off it -- a bare
+    # `logging.warning(...)`, whose record is named `root`, not `kit.scout` -- and a
+    # JSON-shaped one of those was measured as missed. A scout run logs nothing outside its
+    # own logger, so anything arriving here is a finding whatever its shape. The filter must
+    # match the exact name and its children: `startswith("kit")` matches neither `root` nor
+    # anything a bare `logging` call produces, and passed against every mutant.
+    off_scout = io.StringIO()
+    stray = logging.StreamHandler(off_scout)
+    stray.setFormatter(logging.Formatter("%(name)s %(message)s"))
+    stray.addFilter(lambda r: r.name != "kit.scout" and not r.name.startswith("kit.scout."))
     root = logging.getLogger()
-    previous = root.level
-    root.addHandler(handler)
-    root.setLevel(logging.DEBUG)
+    root_previous = root.level
+    root.addHandler(stray)
+    root.setLevel(logging.INFO)
+    probe = "zzPROBE4471zz"
     try:
         result = scout(SAMPLE, Scripted(brief_reply(data)))
+        # A positive control for the `off_scout` assertion below, which is why that assertion
+        # is an equality rather than a check for emptiness. Emptiness would have been
+        # satisfied for free by any edit detaching the handler, raising the root level or
+        # widening the filter -- structurally the same shape as the `startswith("{")` filter
+        # this test used to carry. Review of #51 measured exactly that: deleting
+        # `root.addHandler(stray)` left 93 passed. This line, off a logger the filter keeps,
+        # is what proves the net was still up when the stream came back without a leak in it.
+        logging.getLogger("tests.probe").info(probe)
     finally:
-        root.removeHandler(handler)
-        root.setLevel(previous)
+        scout_log.removeHandler(handler)
+        scout_log.setLevel(previous)
+        root.removeHandler(stray)
+        root.setLevel(root_previous)
 
-    lines = [line for line in stream.getvalue().splitlines() if line.startswith("{")]
-    assert len(lines) >= 2, f"expected a drop line and a done line, got {stream.getvalue()!r}"
+    assert off_scout.getvalue() == f"tests.probe {probe}\n", (
+        "expected exactly the probe line: a scout run logs nothing outside `kit.scout`, and "
+        f"the probe proves the handler was attached. Got {off_scout.getvalue()!r}"
+    )
+
+    text = stream.getvalue()
+    # Every line, unfiltered. This read `if line.startswith("{")`, which discarded exactly the
+    # prose lines the test exists to catch -- so the comment "a plain-text log line fails here"
+    # was false, and a `log.warning("dropped finding %d: %s", index, finding.title)` added to
+    # `verify.py` put parsed model output into the stream with the whole suite still green.
+    assert text.strip(), "nothing was logged, so this would pass for free"
+    lines = [line for line in text.splitlines() if line.strip()]
+    assert len(lines) >= 2, f"expected a drop line and a done line, got {text!r}"
     events = []
     for line in lines:
-        body = json.loads(line)  # a plain-text log line fails here
+        body = json.loads(line)  # raises on a prose line, which is the assertion
         extra = sorted(set(body) - set(FIELDS))
         assert not extra, f"key outside the fixed set: {extra}"
         events.append(body["event"])

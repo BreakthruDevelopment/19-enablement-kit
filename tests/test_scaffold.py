@@ -714,7 +714,11 @@ def test_a_template_over_the_sandbox_cap_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = tmp_path / "repo"
-    cap = SandboxLimits().max_file_bytes
+    # The literal, not `SandboxLimits().max_file_bytes`: re-deriving the expectation from the
+    # very constant under test moves the bound with the constant, so the test cannot fail when
+    # the cap changes. `tests/test_config.py` pins that the default still *is* this number.
+    cap = 512 * 1024
+    assert cap == SandboxLimits().max_file_bytes
     # One byte over the cap and otherwise *valid*: UTF-8, no NUL, no CR, and it ends with a
     # newline. `b"x" * (cap + 1)` has no trailing newline, so `_check_content`'s newline rule
     # refuses it too and the test passed with the cap deleted.
