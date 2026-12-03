@@ -13,11 +13,13 @@ import io
 import json
 import logging
 import re
+import sysconfig
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
+import agent_container
 import pytest
 from agent_container.core.budget import Budget
 from agent_container.core.messages import ModelRequest, ModelResponse
@@ -981,6 +983,85 @@ def test_a_key_outside_the_fixed_set_never_reaches_a_log_line() -> None:
     assert "secret text" not in json.dumps(body)
 
 
+_PATHS = sysconfig.get_paths()
+
+
+def _is_stdlib(pathname: str) -> bool:
+    """Whether a log record came out of the standard library.
+
+    This is how the off-`kit.scout` handler below excludes `asyncio`'s `Using selector:
+    EpollSelector` -- emitted by `asyncio.run` in `kit/scout/command.py` -- without a
+    logger-name blocklist, which would silently stop covering whatever was added to it.
+
+    Site-packages is deliberately *not* treated as the standard library. `agent_container` is
+    a real dependency, the model's reply flows through its `ModelProvider` and `ModelRequest`,
+    and it has live loggers of its own, so a leak from there must still be caught. A plain
+    system install can place site-packages underneath the stdlib directory, so those prefixes
+    are subtracted before the stdlib test rather than after.
+
+    A path that cannot be classified -- `"<string>"` from `exec`, a relative path, an empty
+    one -- is reported as *not* stdlib, so the record is kept and the assertion goes red.
+    `is_relative_to` returns `False` for these rather than raising, so an include-only test
+    would have dropped them silently; review of #53 measured an `exec`'d leak passing that way.
+    """
+    try:
+        path = Path(pathname)
+        if not path.is_absolute():
+            return False
+        for key in ("purelib", "platlib"):
+            site = _PATHS.get(key)
+            if site is not None and path.is_relative_to(site):
+                return False
+        stdlib = _PATHS.get("stdlib")
+        if stdlib is None:
+            return False
+        return path.is_relative_to(stdlib)
+    except (OSError, ValueError):
+        return False
+
+
+def _off_scout(record: logging.LogRecord) -> bool:
+    """Keep a record a scout run should not have produced at all.
+
+    `kit.scout` and its children go to the other handler, which asserts they are JSON. The
+    name test must be exact: `startswith("kit")` matches neither `root` nor anything a bare
+    `logging.warning(...)` produces, and passed against every mutant in #51.
+    """
+    if record.name == "kit.scout" or record.name.startswith("kit.scout."):
+        return False
+    return not _is_stdlib(record.pathname)
+
+
+def test_the_off_scout_filter_keeps_everything_but_the_stdlib() -> None:
+    """The keep-set, pinned directly.
+
+    Without this, the origin clause had no control of its own: review of #53 measured that
+    pointing it at a directory matching nothing left the suite green, because the probe was
+    kept by a logger-name special case instead. Every row here is a path the scout could
+    realistically produce a record from.
+    """
+
+    def record(pathname: str, name: str = "root") -> logging.LogRecord:
+        return logging.LogRecord(name, logging.DEBUG, pathname, 1, "m", None, None)
+
+    # Kept: anything that is not the standard library is a line the scout should not have
+    # written, whatever its level or logger name.
+    assert _off_scout(record(kit.__file__)), "a record from kit/ must be kept"
+    assert _off_scout(record(agent_container.__file__)), "site-packages must be kept"
+    assert _off_scout(record(__file__)), "the test's own probe must be kept"
+    for unclassifiable in ("<string>", "<stdin>", "", "relative/path.py"):
+        assert _off_scout(record(unclassifiable)), f"{unclassifiable!r} must be kept, not dropped"
+
+    # Dropped: the standard library, and `kit.scout`'s own records (the other handler's job).
+    assert asyncio.__file__ is not None
+    assert not _off_scout(record(asyncio.__file__)), "the stdlib must be dropped"
+    assert not _off_scout(record(kit.__file__, name="kit.scout"))
+    assert not _off_scout(record(kit.__file__, name="kit.scout.verify"))
+
+    # The stdlib and site-packages must not be the same tree, or the row above is vacuous.
+    assert _PATHS["purelib"] != _PATHS["stdlib"]
+
+
 def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     # The emitter being right is not enough: the three call sites have to use it. This drives a run
     # that logs a drop and a completion, captures the root logger, and parses every line.
@@ -1013,28 +1094,16 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     # must match the exact name and its children: `startswith("kit")` matches neither `root`
     # nor anything a bare `logging` call produces, and passed against every mutant.
     #
-    # The second clause keeps a record only if it came out of the `kit` package, which is what
-    # lets this handler sit at `DEBUG`. At `INFO` -- where #50 left it -- anything emitted off
-    # `kit.scout` below level 20 was invisible: `logging.log(15, ...)` and `logging.debug(...)`
-    # both carried the model's `finding.title` into the stream with the suite green (#52).
-    # Lowering the level alone fails on `asyncio`'s `Using selector: EpollSelector`, from
-    # `asyncio.run` in `kit/scout/command.py`. Filtering by *origin* excludes that
-    # structurally, by where the stdlib lives, rather than by a name blocklist -- a blocklist
-    # silently stops covering whatever is added to it, which is the shape of the
-    # `startswith("{")` filter this test used to carry. `is_relative_to`, not a string prefix,
-    # so a sibling directory like `kitchen/` cannot match. A `kit` record whose path does not
-    # resolve is kept, so the failure is red rather than silent.
+    # `_off_scout` drops the standard library by origin, which is what lets this handler sit
+    # at `DEBUG`. At `INFO` -- where #50 left it -- anything emitted off `kit.scout` below
+    # level 20 was invisible: `logging.log(15, ...)` and `logging.debug(...)` both carried the
+    # model's `finding.title` into the stream with the suite green (#52). The keep-set is
+    # pinned by `test_the_off_scout_filter_keeps_everything_but_the_stdlib` above.
     off_scout = io.StringIO()
     stray = logging.StreamHandler(off_scout)
     stray.setFormatter(logging.Formatter("%(name)s %(message)s"))
-    kit_root = Path(kit.__file__).parent
     probe_logger = "tests.probe"
-    stray.addFilter(
-        lambda r: (
-            (r.name != "kit.scout" and not r.name.startswith("kit.scout."))
-            and (r.name == probe_logger or Path(r.pathname).is_relative_to(kit_root))
-        )
-    )
+    stray.addFilter(_off_scout)
     root = logging.getLogger()
     root_previous = root.level
     root.addHandler(stray)
