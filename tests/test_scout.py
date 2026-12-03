@@ -1079,15 +1079,17 @@ def test_the_off_scout_filter_keeps_everything_but_the_stdlib(
     assert not _off_scout(record(kit.__file__, name="kit.scout.verify"))
     # And the name test is exact, so the kit's *other* loggers stay in the net. Widening it to
     # `startswith("kit")` excludes them, which is a blind spot that shows up only once one of
-    # them logs something -- measured green against every other row here, so this is the only
-    # line that pins it.
+    # them logs something -- measured green against every other row in this file. The two rows
+    # below pin it as a pair: the first catches the widening to `startswith("kit")`, the second
+    # the narrower one that drops the dot from `"kit.scout."`.
     assert _off_scout(record(kit.__file__, name="kit.core.sandbox")), (
         "a kit logger that is not `kit.scout` must be kept: only `kit.scout` and its children "
         "go to the other handler"
     )
     assert _off_scout(record(kit.__file__, name="kit.scoutish")), "not a `kit.scout` child"
 
-    # The stdlib and site-packages must not be the same tree, or the row above is vacuous.
+    # The stdlib and site-packages must not be the same tree, or the `agent_container.__file__`
+    # row in the kept block above is vacuous.
     assert _PATHS["purelib"] != _PATHS["stdlib"]
 
     # ... and *because* that holds, the `purelib`/`platlib` subtraction is a no-op in this
@@ -1140,8 +1142,6 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     # property. Both `kit/scout/verify.py` and `kit/scout/pipeline.py` log under this name.
     scout_log = logging.getLogger("kit.scout")
     previous = scout_log.level
-    scout_log.addHandler(handler)
-    scout_log.setLevel(logging.DEBUG)
     # A second handler on root with `kit.scout`'s own records filtered out. Narrowing to
     # `kit.scout` above would otherwise stop covering a line logged off it -- a bare
     # `logging.warning(...)`, whose record is named `root`, not `kit.scout` -- and a
@@ -1162,12 +1162,13 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     stray.addFilter(_off_scout)
     root = logging.getLogger()
     root_previous = root.level
-    root.addHandler(stray)
-    root.setLevel(logging.DEBUG)
     probe = "zzPROBE4471zz"
-    # Built before any handler is attached: `root.addHandler` and `setLevel` above sit outside
-    # the `try`, so anything raising between them and it would leave a `DEBUG` root logger
-    # attached for every later test in the session.
+    # Everything that can raise happens before a handler goes on, and every `addHandler` and
+    # `setLevel` is inside the `try` whose `finally` undoes them. Attached out here, a raise
+    # between the attach and the `try` would leave `kit.scout` and the root logger at `DEBUG`
+    # with these handlers on them for every later test in the session. The levels are still
+    # captured out here so `finally` can restore them whether or not the attach ran;
+    # `removeHandler` is a no-op for a handler that was never added.
     reply = brief_reply(data)
     # A second root capture, this one *unfiltered*. `_off_scout` hangs the keep/drop decision on
     # `record.pathname`, and this property is about content, not origin: review of #53 measured
@@ -1190,8 +1191,12 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     everything = io.StringIO()
     unfiltered = logging.StreamHandler(everything)
     unfiltered.setFormatter(logging.Formatter("%(name)s %(levelname)s %(message)s"))
-    root.addHandler(unfiltered)
     try:
+        scout_log.addHandler(handler)
+        scout_log.setLevel(logging.DEBUG)
+        root.addHandler(stray)
+        root.addHandler(unfiltered)
+        root.setLevel(logging.DEBUG)
         result = scout(SAMPLE, Scripted(reply))
         # A positive control for the `off_scout` assertion below, which is why that assertion
         # is an equality rather than a check for emptiness. Emptiness would have been
@@ -1225,8 +1230,9 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
         the range is ruled out by a collision that actually happens in this fixture.
 
         6 is the smallest value that is safe by construction rather than by measurement. Of
-        the 54 strings this fixture supplies, exactly one is a substring of a token the kit
-        legitimately logs: `"order"` (5 characters), `modules[0].name`, inside the `section`
+        the 54 *distinct* strings this fixture supplies (58 with duplicates, 63 once this test
+        appends its own finding), exactly one is a substring of a token the kit legitimately
+        logs: `"order"` (5 characters), `modules[0].name`, inside the `section`
         value `recommended_order` that `verify.py` passes to `_drop`. No entry of that section
         is dropped here, so the collision is latent rather than observed -- it is a hazard this
         floor is set to avoid, not a failure anyone has seen. Every other string under 6
@@ -1255,10 +1261,13 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     # `reply.text` directly would not do it -- `json.dumps` escapes the quotes inside
     # `evidence_quote`, so the string a leak would print is not a substring of the payload.
     assert json.loads(reply.text) == data, "the reply the provider returns is not this fixture"
-    # `len(nonce)` first, and it is not decoration: `"" in anything` is True, so without it an
-    # empty nonce satisfies the next line for free. This guard was measured during development,
-    # lost in a revert, and the review of `d948798` caught the claim standing in a commit
-    # message with the control green -- `nonce = ""` and `nonce = "z"` both passed.
+    # This guard is the only thing that catches a nonce too short to be its own: `nonce = "z"`
+    # leaves `len(carries) == 4` below satisfied -- `"z"` really is in all four fields -- while
+    # a one-character needle would match half the fixture. An *empty* nonce is caught by the
+    # count instead (`""` is in every string, so `carries` is 57, not 4), so this line and that
+    # one cover different cases. It was written during development and lost in a revert, and
+    # the review of `d948798` found the commit message claiming it while `nonce = ""` and
+    # `nonce = "z"` both passed. Committed now, and both go red.
     assert len(nonce) >= 8, f"the nonce must be long enough to be its own: {nonce!r}"
     # Four, not `any`: the appended finding carries the nonce in all four of its text fields,
     # and `any` was satisfied by one, so stripping it from `files` alone passed. One per field.
