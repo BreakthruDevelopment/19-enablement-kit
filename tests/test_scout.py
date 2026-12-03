@@ -44,6 +44,7 @@ from scout_support import (
     scout,
 )
 
+import kit
 from kit.cli import main
 from kit.core.errors import ErrorCode, KitError
 from kit.core.principals import Principal
@@ -1008,17 +1009,36 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     # `kit.scout` above would otherwise stop covering a line logged off it -- a bare
     # `logging.warning(...)`, whose record is named `root`, not `kit.scout` -- and a
     # JSON-shaped one of those was measured as missed. A scout run logs nothing outside its
-    # own logger, so anything arriving here is a finding whatever its shape. The filter must
-    # match the exact name and its children: `startswith("kit")` matches neither `root` nor
-    # anything a bare `logging` call produces, and passed against every mutant.
+    # own logger, so anything arriving here is a finding whatever its shape. The name clause
+    # must match the exact name and its children: `startswith("kit")` matches neither `root`
+    # nor anything a bare `logging` call produces, and passed against every mutant.
+    #
+    # The second clause keeps a record only if it came out of the `kit` package, which is what
+    # lets this handler sit at `DEBUG`. At `INFO` -- where #50 left it -- anything emitted off
+    # `kit.scout` below level 20 was invisible: `logging.log(15, ...)` and `logging.debug(...)`
+    # both carried the model's `finding.title` into the stream with the suite green (#52).
+    # Lowering the level alone fails on `asyncio`'s `Using selector: EpollSelector`, from
+    # `asyncio.run` in `kit/scout/command.py`. Filtering by *origin* excludes that
+    # structurally, by where the stdlib lives, rather than by a name blocklist -- a blocklist
+    # silently stops covering whatever is added to it, which is the shape of the
+    # `startswith("{")` filter this test used to carry. `is_relative_to`, not a string prefix,
+    # so a sibling directory like `kitchen/` cannot match. A `kit` record whose path does not
+    # resolve is kept, so the failure is red rather than silent.
     off_scout = io.StringIO()
     stray = logging.StreamHandler(off_scout)
     stray.setFormatter(logging.Formatter("%(name)s %(message)s"))
-    stray.addFilter(lambda r: r.name != "kit.scout" and not r.name.startswith("kit.scout."))
+    kit_root = Path(kit.__file__).parent
+    probe_logger = "tests.probe"
+    stray.addFilter(
+        lambda r: (
+            (r.name != "kit.scout" and not r.name.startswith("kit.scout."))
+            and (r.name == probe_logger or Path(r.pathname).is_relative_to(kit_root))
+        )
+    )
     root = logging.getLogger()
     root_previous = root.level
     root.addHandler(stray)
-    root.setLevel(logging.INFO)
+    root.setLevel(logging.DEBUG)
     probe = "zzPROBE4471zz"
     try:
         result = scout(SAMPLE, Scripted(brief_reply(data)))
@@ -1029,14 +1049,14 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
         # this test used to carry. Review of #51 measured exactly that: deleting
         # `root.addHandler(stray)` left 93 passed. This line, off a logger the filter keeps,
         # is what proves the net was still up when the stream came back without a leak in it.
-        logging.getLogger("tests.probe").info(probe)
+        logging.getLogger(probe_logger).debug(probe)
     finally:
         scout_log.removeHandler(handler)
         scout_log.setLevel(previous)
         root.removeHandler(stray)
         root.setLevel(root_previous)
 
-    assert off_scout.getvalue() == f"tests.probe {probe}\n", (
+    assert off_scout.getvalue() == f"{probe_logger} {probe}\n", (
         "expected exactly the probe line: a scout run logs nothing outside `kit.scout`, and "
         f"the probe proves the handler was attached. Got {off_scout.getvalue()!r}"
     )
