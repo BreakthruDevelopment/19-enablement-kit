@@ -1004,11 +1004,32 @@ def test_every_log_call_in_the_scout_emits_one_json_object() -> None:
     previous = scout_log.level
     scout_log.addHandler(handler)
     scout_log.setLevel(logging.DEBUG)
+    # A second handler on root with `kit.scout`'s own records filtered out. Narrowing to
+    # `kit.scout` above would otherwise stop covering a line logged off it -- a bare
+    # `logging.warning(...)`, whose record is named `root`, not `kit.scout` -- and a
+    # JSON-shaped one of those was measured as missed. A scout run logs nothing outside its
+    # own logger, so anything arriving here is a finding whatever its shape. The filter must
+    # match the exact name and its children: `startswith("kit")` matches neither `root` nor
+    # anything a bare `logging` call produces, and passed against every mutant.
+    off_scout = io.StringIO()
+    stray = logging.StreamHandler(off_scout)
+    stray.setFormatter(logging.Formatter("%(name)s %(message)s"))
+    stray.addFilter(lambda r: r.name != "kit.scout" and not r.name.startswith("kit.scout."))
+    root = logging.getLogger()
+    root_previous = root.level
+    root.addHandler(stray)
+    root.setLevel(logging.INFO)
     try:
         result = scout(SAMPLE, Scripted(brief_reply(data)))
     finally:
         scout_log.removeHandler(handler)
         scout_log.setLevel(previous)
+        root.removeHandler(stray)
+        root.setLevel(root_previous)
+
+    assert off_scout.getvalue() == "", (
+        f"the scout logged outside `kit.scout`: {off_scout.getvalue()!r}"
+    )
 
     text = stream.getvalue()
     # Every line, unfiltered. This read `if line.startswith("{")`, which discarded exactly the

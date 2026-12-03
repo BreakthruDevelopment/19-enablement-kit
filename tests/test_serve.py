@@ -545,9 +545,14 @@ def test_log_error_writes_nothing(capsys: pytest.CaptureFixture[str]) -> None:
     assert HealthHandler.log_error is not BaseHTTPRequestHandler.log_error
     assert HealthHandler.log_message is not BaseHTTPRequestHandler.log_message
     # `__new__`: the base class handles a whole request inside `__init__`, so a real instance
-    # would need a socket. These two methods touch no instance state.
+    # would need a socket. These two methods read no instance state today.
     handler = HealthHandler.__new__(HealthHandler)
     requestline = f"GET /{JUNK} HTTP/1.1"
+    # Set anyway: without these, an override written as `sys.stderr.write(getattr(self,
+    # "requestline", ""))` writes nothing under `__new__` and the test passes while leaking the
+    # raw request line in production. Review of #51 measured that mutant as 119 passed.
+    handler.requestline = requestline
+    handler.client_address = ("127.0.0.1", 1)
     handler.log_error('"%s" %s %s', requestline, 400, "-")
     handler.log_message('"%s" %s %s', requestline, 404, "-")
     captured = capsys.readouterr()
