@@ -51,7 +51,7 @@ from kit.review import (
 from kit.review.command import run_review_command
 from kit.review.criteria import parse_criteria
 from kit.review.inputs import MAX_DIFF_BYTES, MAX_DIFF_FILES, check_diff
-from kit.review.passes import PassStatus
+from kit.review.passes import MAX_OUTPUT_TOKENS, PassStatus, fence
 from kit.review.schema import (
     MAX_FINDINGS_PER_PASS,
     MAX_FINDINGS_SCHEMA,
@@ -633,6 +633,69 @@ def test_the_fence_nonce_is_stripped_from_the_diff_the_model_reads() -> None:
     text = made[PassName.SECURITY].requests[0].messages[0].content[0]
     body = getattr(text, "text", "")
     assert body.count(nonce) == 2  # the opening and the closing fence, and nothing from the diff
+
+
+def test_the_per_call_output_cap_is_pinned_on_every_request() -> None:
+    """The cap's *value*, and that every request carries it.
+
+    `8_000` as a literal, not `MAX_OUTPUT_TOKENS`: spelled with the constant this test would move
+    with the cap and pin nothing, which is what #29 and #33 swept out of the cap tests. Measured
+    before this change: `MAX_OUTPUT_TOKENS` 8_000 -> 800_000, a 100x loosening, survived all 966
+    tests, and no test asserted anything about a review request's `max_tokens` at all.
+
+    Why the value matters and not just the field: `default_budget()` allows 800_000 tokens for the
+    five calls (`kit/review/pipeline.py`), so a per-call ceiling raised to that figure lets one
+    runaway reply spend the whole run. The next pass then takes `BUDGET_EXHAUSTED`, becomes
+    `FAILED`, and `ReviewResult.complete` goes false -- so the review is not posted at all. The
+    scout pins the same cap on its own request in `tests/test_scout.py`.
+    """
+    providers, made = scripted()
+    run(demo_diff(), providers)
+    sent = [request for script in made.values() for request in script.requests]
+    assert sent, "no request reached a provider, so the cap was never exercised"
+    for request in sent:
+        assert request.max_tokens == 8_000
+
+    assert MAX_OUTPUT_TOKENS == 8_000
+
+
+@pytest.mark.parametrize(
+    "nonce",
+    ["", "a", "ab", "a>b", "abc def", "0123456-89abcdef", "x" * 7, "x" * 65],
+    ids=["empty", "one", "two", "angle", "space", "hyphen", "short", "long"],
+)
+def test_fence_refuses_a_nonce_that_cannot_carry_it(nonce: str) -> None:
+    """`fence` validates its nonce, and nothing on `main` noticed when it stopped.
+
+    Measured before this change: deleting `check_nonce(nonce)` from `kit/review/passes.py`
+    survived all 966 tests. `check_nonce` appeared nowhere in `tests/`, because every test reaches
+    `fence` through `run_review`, whose nonce defaults to `secrets.token_hex(8)` and is therefore
+    always valid -- the one input class that tells the guarded version from the unguarded one was
+    never supplied. `fence` is exported and `run_review`'s `nonce=` is public, so the guard is
+    reachable from outside this package.
+
+    The two load-bearing cases, measured against the unguarded body:
+
+    * `""` does not return. `while nonce in cleaned: cleaned.replace(nonce, "")` has `"" in
+      cleaned` always true and `replace("", "")` a fixed point, so this case is red only because
+      `timeout = 60` (`pyproject.toml`) turns the stall into a failure. The other seven fail fast,
+      so the parametrised test as a whole does not depend on that timeout.
+    * `"a>b"` renders a fence the content can close: the header terminates early at
+      `<diff fence=a>` and a closing tag lands at column 0 inside the block. That is the attack
+      `agent_container/core/fence.py` gives as the reason `check_nonce` exists.
+    """
+    with pytest.raises(ValueError):
+        fence("diff", "payload", nonce)
+
+
+def test_fence_accepts_the_nonce_the_pipeline_generates() -> None:
+    """The refusals above are a guard, not a wall: the real nonce shape still works.
+
+    Without this, making `check_nonce` refuse everything would pass the test above.
+    """
+    body = fence("diff", "payload", NONCE)
+    assert body == f"<diff fence={NONCE}>\npayload\n</diff fence={NONCE}>"
+    assert fence("diff", f"a{NONCE}b", NONCE).count(NONCE) == 2  # stripped from the content
 
 
 # --- Input caps ---------------------------------------------------------------------------------
