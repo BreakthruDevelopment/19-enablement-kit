@@ -7,6 +7,7 @@ not something to put in a public repository.
 """
 
 import os
+import stat
 import traceback
 from collections.abc import Iterator
 from pathlib import Path
@@ -376,6 +377,31 @@ def test_lead_writes_only_under_the_write_root(tmp_path: Path) -> None:
     written = box.write_text("docs/CLAUDE.md", "# rules\n")
     assert written == (target / "docs" / "CLAUDE.md").resolve()
     assert written.read_text() == "# rules\n"
+
+
+def test_a_written_file_gets_its_mode_through_the_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `write_text` used to write, close, then `os.chmod` the temporary's *name*. The name sits
+    # in a directory the caller can write, so between the close and the `chmod` a racing local
+    # process could swap it and have its own file set to 0644. `os.fchmod` on the descriptor
+    # cannot be redirected. Nothing pinned either the mechanism or the mode (`#58`, B4), so:
+    # refuse `os.chmod` outright, and require the mode to land anyway.
+    def no_chmod_by_name(*args: object, **kwargs: object) -> None:
+        raise AssertionError("os.chmod by name: use os.fchmod on the descriptor")
+
+    monkeypatch.setattr(os, "chmod", no_chmod_by_name)
+    root = _tree(tmp_path / "repo")
+    target = tmp_path / "target"
+    target.mkdir()
+    box = Sandbox(Principal.lead("lead"), [root], write_root=target)
+    previous = os.umask(0o000)  # `fchmod` ignores the mask; this only proves it stays 0o644.
+    try:
+        written = box.write_text("docs/CLAUDE.md", "# rules\n")
+    finally:
+        os.umask(previous)
+    assert written.read_text() == "# rules\n"
+    assert stat.S_IMODE(written.stat().st_mode) == 0o644
 
 
 def test_lead_cannot_write_outside_the_write_root(tmp_path: Path) -> None:

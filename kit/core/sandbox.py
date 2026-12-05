@@ -79,6 +79,10 @@ __all__ = ["DENY_PATTERNS", "Refusal", "Sandbox", "Usage"]
 # Matched against every segment of a resolved path, relative to its root.
 DENY_PATTERNS: tuple[str, ...] = (".git", ".env*", "*.pem", "id_*", "secrets", ".claude")
 
+# The mode a written file ends up with. `mkstemp` makes it 0600; this is what the caller
+# expects to find afterwards. The test asserts the octal literal, not this name.
+_FILE_MODE = 0o644
+
 
 @dataclass(frozen=True, slots=True)
 class Usage:
@@ -392,6 +396,11 @@ class Sandbox:
         except (OSError, ValueError) as err:
             self._refuse(ErrorCode.WRITE_FAILED, cause=err)
         try:
+            # `fchmod` on the descriptor, before the close, rather than `chmod` on the
+            # temporary's name after it: the name sits in a directory the caller can write, so
+            # between the close and a `chmod` a racing local process could swap it and have its
+            # own file set to 0644. The descriptor cannot be redirected.
+            os.fchmod(descriptor, _FILE_MODE)
             _write_all(descriptor, data)
             # Closed here rather than in a `finally`: a deferred `ENOSPC` or `EIO` surfaces at
             # the close, after the last `write` returned, and a scaffold that reports success on
@@ -402,7 +411,6 @@ class Sandbox:
             _unlink_quietly(temporary)
             self._refuse(ErrorCode.WRITE_FAILED, cause=err)
         try:
-            os.chmod(temporary, 0o644)
             os.replace(temporary, real)
         except OSError as err:
             _unlink_quietly(temporary)
