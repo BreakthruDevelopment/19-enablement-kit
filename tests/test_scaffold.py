@@ -25,7 +25,7 @@ from kit.core.errors import ErrorCode, KitError
 from kit.core.principals import Capability, Principal, assert_can
 from kit.scaffold.errors import ScaffoldCode, ScaffoldError
 from kit.scaffold.factory import Manifest, _within, write_scaffold
-from kit.scaffold.templates import Kind, LoadedTemplate
+from kit.scaffold.templates import Kind, LoadedTemplate, load_kind
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / "kit" / "scaffold" / "templates"
@@ -904,9 +904,19 @@ def test_a_directory_swapped_for_a_link_mid_write_refuses_and_writes_nothing_out
     target = tmp_path / "repo"
     outside = tmp_path / "outside"
     outside.mkdir()
-    # `docs/adr/CLAUDE.md` is the last output DOCS_ONLY writes, and `docs/adr` holds nothing
-    # else, so it can be swapped for a link with nothing left to re-verify it.
-    assert EXPECTED[Kind.DOCS_ONLY][-1] == "docs/adr/CLAUDE.md"
+    # The scenario needs a directory that nothing staged *after* it will re-check, so the
+    # swap is never re-verified. `docs/adr` is one: it holds a single output, and every item
+    # the factory writes after that one lives under `.claude/`.
+    #
+    # This asserts the write order from `load_kind`, which is what the factory follows -- not
+    # `EXPECTED`, which is the *sorted* manifest. The two differ: `docs/adr/CLAUDE.md` sorts
+    # last but is written 6th of 10, so `EXPECTED[...][-1] == "docs/adr/CLAUDE.md"` is true
+    # for the wrong reason and would stay true if a later template broke the premise.
+    written_order = [item.output for item in load_kind(Kind.DOCS_ONLY)]
+    swap_point = written_order.index("docs/adr/CLAUDE.md")
+    assert not [
+        output for output in written_order[swap_point + 1 :] if output.startswith("docs/adr/")
+    ], "a later item would re-check the swapped directory; pick another swap point"
 
     real_mkstemp = tempfile.mkstemp
     swapped = False
@@ -965,9 +975,16 @@ def test_scaffold_files_and_directories_get_the_modes_the_client_expects(
     for relative in manifest.files:
         mode = stat.S_IMODE((target / relative).stat().st_mode)
         assert mode == 0o644, f"{relative} is {oct(mode)}"
-    for relative in (".claude", ".claude/commands", ".claude/skills", "docs", "docs/adr"):
-        mode = stat.S_IMODE((target / relative).stat().st_mode)
-        assert mode == 0o755, f"{relative} is {oct(mode)}"
+    # Derived from the manifest, not hardcoded, so a new template's directory is covered
+    # without anyone remembering to add it. The target root is included: `_mkdir` creates it
+    # with the same constant.
+    directories = {Path(relative).parent for relative in manifest.files} - {Path(".")}
+    nested = {parent for relative in directories for parent in relative.parents} - {Path(".")}
+    assert directories, "no directories to check -- the manifest is flat?"
+    for directory in sorted(directories | nested):
+        mode = stat.S_IMODE((target / directory).stat().st_mode)
+        assert mode == 0o755, f"{directory} is {oct(mode)}"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755, "the target root itself"
 
 
 def test_a_staged_file_is_chmodded_through_its_descriptor_not_its_name(
