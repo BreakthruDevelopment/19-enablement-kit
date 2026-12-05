@@ -38,7 +38,7 @@ from kit.session import (
     resume,
     transcript_is_sendable,
 )
-from kit.session.models import MAX_SESSION_BYTES
+from kit.session.models import MAX_SESSION_BYTES, session_id_ok
 
 ID_A = "a" * 32
 ID_B = "b" * 32
@@ -336,6 +336,52 @@ def test_a_missing_session_is_not_found_and_a_bad_id_is_not_a_path(tmp_path: Pat
     assert bad.value.reason is SessionReason.INVALID
     assert "passwd" not in str(bad.value)
     assert not (tmp_path / "passwd").exists()
+
+
+def test_session_id_ok_rejects_a_traversal_and_anything_outside_the_charset() -> None:
+    # `test_a_missing_session_is_not_found_and_a_bad_id_is_not_a_path` *looks* like it pins
+    # `session_id_ok`: it feeds `"../passwd"` and asserts `INVALID`. It does not. That refusal
+    # comes from `_file`'s `path.parent != root` check, so widening this regex could not make it
+    # fail -- measured in `#58` (B3): `session_id_ok` widened to `value != ""` left the suite at
+    # 976 passed. The two guards are mutually redundant, and each needs a case only it can
+    # refuse. This is the unit half.
+    assert session_id_ok("f" * 32) is True
+    assert session_id_ok("../passwd") is False
+    assert session_id_ok("/etc/passwd") is False
+    assert session_id_ok("F" * 32) is False  # hex, but upper case
+    assert session_id_ok("g" * 32) is False  # lower case, but not hex
+    assert session_id_ok("f" * 31) is False
+    assert session_id_ok("f" * 33) is False
+    assert session_id_ok("") is False
+    assert session_id_ok("f" * 32 + ".json") is False
+
+
+def test_an_id_only_the_charset_rule_can_refuse(tmp_path: Path) -> None:
+    # 32 characters and no separator, so `root / f"{id}.json"` has `parent == root` and the
+    # parent check cannot fire. Only `session_id_ok` stands between this and a filename.
+    store = _store(tmp_path / "sessions")
+    bad = "F" * 32
+    assert (tmp_path / "sessions").joinpath(f"{bad}.json").parent == tmp_path / "sessions"
+    with pytest.raises(SessionError) as caught:
+        store.get(DEV, bad)
+    assert caught.value.reason is SessionReason.INVALID
+    assert bad not in str(caught.value)
+
+
+def test_an_id_only_the_parent_check_can_refuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The mirror image: with the charset rule satisfied by construction, the parent check is
+    # the only thing left. Patching `session_id_ok` as the store sees it is the honest way to
+    # isolate it -- the production regex already refuses this id, which is exactly why the
+    # parent check is otherwise untestable and was found unpinned.
+    monkeypatch.setattr("kit.session.store.session_id_ok", lambda _value: True)
+    store = _store(tmp_path / "sessions")
+    with pytest.raises(SessionError) as caught:
+        store.get(DEV, "../passwd")
+    assert caught.value.reason is SessionReason.INVALID
+    assert "passwd" not in str(caught.value)
+    assert not (tmp_path / "passwd.json").exists()
 
 
 # -- fork ------------------------------------------------------------------------

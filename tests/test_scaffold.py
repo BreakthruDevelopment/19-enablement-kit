@@ -12,6 +12,8 @@ import difflib
 import errno
 import json
 import os
+import stat
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
@@ -22,8 +24,8 @@ from kit.core.config import SandboxLimits
 from kit.core.errors import ErrorCode, KitError
 from kit.core.principals import Capability, Principal, assert_can
 from kit.scaffold.errors import ScaffoldCode, ScaffoldError
-from kit.scaffold.factory import Manifest, write_scaffold
-from kit.scaffold.templates import Kind, LoadedTemplate
+from kit.scaffold.factory import Manifest, _within, write_scaffold
+from kit.scaffold.templates import Kind, LoadedTemplate, load_kind
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / "kit" / "scaffold" / "templates"
@@ -859,3 +861,145 @@ def test_a_target_whose_last_component_is_dotdot_is_refused(tmp_path: Path) -> N
         write_scaffold(tmp_path / "repo" / "..", Kind.DOCS_ONLY, _lead(), force=True)
     assert caught.value.code is ScaffoldCode.TARGET_UNUSABLE
     assert not (tmp_path / "CLAUDE.md").exists()
+
+
+def test_within_is_not_a_string_prefix() -> None:
+    # `_within`'s docstring says "not a string prefix: `/repo` is not `/repo-other`", and until
+    # this test nothing checked it. Replacing the body with
+    # `str(candidate).startswith(str(root))` -- the exact mistake the docstring warns about --
+    # left the suite byte-identical at 976 passed while making a sibling-directory write
+    # reachable (`#58`, B1). A unit test is the cheap half of closing that: the window the
+    # prefix form opens is exercised end-to-end by the TOCTOU test below.
+    root = Path("/a/repo")
+    assert _within(root, root) is True
+    assert _within(Path("/a/repo/sub/CLAUDE.md"), root) is True
+    # The sibling whose name merely starts with the root's.
+    assert _within(Path("/a/repo-other"), root) is False
+    assert _within(Path("/a/repo-other/CLAUDE.md"), root) is False
+    assert _within(Path("/a/repository/x"), root) is False
+    # And the ordinary outsiders.
+    assert _within(Path("/a"), root) is False
+    assert _within(Path("/b/repo/x"), root) is False
+
+
+def test_a_directory_swapped_for_a_link_mid_write_refuses_and_writes_nothing_outside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The resolve-then-write window: a component checked before `mkstemp` and swapped after.
+
+    `_preflight` is the only layer in this window with a test of its own, and it runs only when
+    the target root already exists, so the fresh-directory path reaches `_stage` and `_commit`
+    with nothing pinning either. `#58` (B2) measured it: deleting `_stage`'s
+    `_real_inside(root, Path(temporary))` *and* `_commit`'s destination guards left the suite at
+    exactly 976 passed and put `SKILL.md` under a directory outside the target root.
+
+    The layers are deliberately redundant, so no single-line deletion can be made to fail here
+    -- that is what redundancy means, and this test does not pretend otherwise. What it pins is
+    the window itself: after this, the guards cannot *all* be removed while CI stays green, and
+    the escape the issue demonstrated has a failing test.
+
+    The swap is done inside `mkstemp` on the last item's directory, so no later item re-checks
+    that component -- the hardest shape, and the one the issue exploited.
+    """
+    target = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    # The scenario needs a directory that nothing staged *after* it will re-check, so the
+    # swap is never re-verified. `docs/adr` is one: it holds a single output, and every item
+    # the factory writes after that one lives under `.claude/`.
+    #
+    # This asserts the write order from `load_kind`, which is what the factory follows -- not
+    # `EXPECTED`, which is the *sorted* manifest. The two differ: `docs/adr/CLAUDE.md` sorts
+    # last but is written 6th of 10, so `EXPECTED[...][-1] == "docs/adr/CLAUDE.md"` is true
+    # for the wrong reason and would stay true if a later template broke the premise.
+    written_order = [item.output for item in load_kind(Kind.DOCS_ONLY)]
+    swap_point = written_order.index("docs/adr/CLAUDE.md")
+    assert not [
+        output for output in written_order[swap_point + 1 :] if output.startswith("docs/adr/")
+    ], "a later item would re-check the swapped directory; pick another swap point"
+
+    real_mkstemp = tempfile.mkstemp
+    swapped = False
+
+    def swapping_mkstemp(
+        suffix: str | None = None,
+        prefix: str | None = None,
+        # `dir` shadows no builtin here and matches `tempfile.mkstemp`'s own parameter name,
+        # which the factory passes by keyword.
+        dir: Path | str | None = None,
+        text: bool = False,
+    ) -> tuple[int, str]:
+        nonlocal swapped
+        if not swapped and isinstance(dir, Path) and dir.name == "adr":
+            # Checked a moment ago as a real directory inside the root; now a link out of it.
+            dir.rmdir()
+            dir.symlink_to(outside)
+            swapped = True
+        return real_mkstemp(suffix=suffix, prefix=prefix, dir=dir, text=text)
+
+    monkeypatch.setattr(tempfile, "mkstemp", swapping_mkstemp)
+
+    with pytest.raises(ScaffoldError) as caught:
+        write_scaffold(target, Kind.DOCS_ONLY, _lead())
+
+    # The hook has to have fired, or this test proves nothing: a silent no-op is exactly the
+    # defect class `#58` is about.
+    assert swapped is True
+    assert caught.value.code is ScaffoldCode.OUTSIDE_TARGET
+    # Nothing reached the directory the link pointed at, and no staged copy was left behind.
+    assert sorted(path.name for path in outside.iterdir()) == []
+
+
+def test_scaffold_files_and_directories_get_the_modes_the_client_expects(
+    tmp_path: Path,
+) -> None:
+    # `#58` (B4): `0o644` -> `0o666` and `mkdir(mode=0o755)` -> `0o777` both left the suite at
+    # 976 passed, so `kit new` could start emitting world-writable files and directories into a
+    # client's repository with green CI. The session store pins its own `0o600` already; this is
+    # the same assertion on the other write path. The octal literals are spelled out here on
+    # purpose: a test that reuses `FILE_MODE`/`DIR_MODE` moves with them and pins nothing.
+    target = tmp_path / "repo"
+    # umask 0, not the ambient value, and that is the whole reason this test can fail.
+    # `mkdir`'s mode argument is masked; `fchmod`'s is not. Under the usual umask of 022,
+    # `mkdir(mode=0o755)` and `mkdir(mode=0o777)` both land on 0o755, so an assertion taken
+    # under the ambient mask cannot tell the two apart -- measured: with umask 022 the
+    # `DIR_MODE -> 0o777` mutation left this file green at 72 passed. Clearing the mask makes
+    # the requested mode the observed mode, which is the constant under test.
+    previous = os.umask(0o000)
+    try:
+        manifest = write_scaffold(target, Kind.DOCS_ONLY, _lead())
+    finally:
+        os.umask(previous)
+
+    assert manifest.files
+    for relative in manifest.files:
+        mode = stat.S_IMODE((target / relative).stat().st_mode)
+        assert mode == 0o644, f"{relative} is {oct(mode)}"
+    # Derived from the manifest, not hardcoded, so a new template's directory is covered
+    # without anyone remembering to add it. The target root is included: `_mkdir` creates it
+    # with the same constant.
+    directories = {Path(relative).parent for relative in manifest.files} - {Path(".")}
+    nested = {parent for relative in directories for parent in relative.parents} - {Path(".")}
+    assert directories, "no directories to check -- the manifest is flat?"
+    for directory in sorted(directories | nested):
+        mode = stat.S_IMODE((target / directory).stat().st_mode)
+        assert mode == 0o755, f"{directory} is {oct(mode)}"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755, "the target root itself"
+
+
+def test_a_staged_file_is_chmodded_through_its_descriptor_not_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `_stage` used to write, close, then `os.chmod` the temporary's *name*. The name sits in a
+    # directory the client can write, so a racing local process could swap it between the close
+    # and the `chmod` and have its own file set to 0644. `os.fchmod` on the descriptor cannot be
+    # redirected. Nothing caught the difference, so: refuse `os.chmod` outright and require the
+    # write to succeed anyway.
+    def no_chmod_by_name(*args: object, **kwargs: object) -> None:
+        raise AssertionError("os.chmod by name: use os.fchmod on the descriptor")
+
+    monkeypatch.setattr(os, "chmod", no_chmod_by_name)
+    target = tmp_path / "repo"
+    manifest = write_scaffold(target, Kind.DOCS_ONLY, _lead())
+    assert manifest.files
+    assert stat.S_IMODE((target / "CLAUDE.md").stat().st_mode) == 0o644
