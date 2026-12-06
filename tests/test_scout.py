@@ -783,12 +783,56 @@ def test_a_file_that_is_not_text_is_skipped_and_counted_as_unreadable(tmp_path: 
     assert result.brief.coverage.files_read == 48
 
 
+def _serving_also(
+    real: Callable[[Path | str], tuple[Path, ...]], extra: Path
+) -> Callable[[Path | str], tuple[Path, ...]]:
+    """`real`, with one more path appended: a listing that has stopped being well-behaved."""
+
+    def serve(path: Path | str) -> tuple[Path, ...]:
+        return (*real(path), extra)
+
+    return serve
+
+
+def test_an_entry_served_from_outside_the_root_is_dropped_counted_and_never_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `Explorer._relative`'s refusal: the shape #60 closed in `kit/core/sandbox.py` one module
+    # over. Nothing the sandbox serves today is outside the resolved root, so the branch is
+    # reached by making its two listings misbehave -- which is the whole reason to refuse
+    # structurally instead of trusting the caller. With a bare `relative_to` both calls below
+    # raise a `ValueError` carrying two absolute paths, which is the one thing a refusal here
+    # may never do; the sibling name `repo-other` is also what a string-prefix root test lets
+    # through, so it is the escape worth modelling.
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "Main.java").write_text("class Main {}\n", "utf-8")
+    other = tmp_path / "repo-other"
+    other.mkdir()
+    (other / "Secret.java").write_text("class Secret {}\n", "utf-8")
+    box = open_sandbox(ENGINEER, root)
+    monkeypatch.setattr(box, "walk", _serving_also(box.walk, other / "Secret.java"))
+    monkeypatch.setattr(box, "list_dir", _serving_also(box.list_dir, other))
+    explorer = Explorer(box)
+
+    assert explorer.list_files() == ("src/Main.java",)
+    assert explorer.list_root() == ("src/",)
+    assert explorer.outside_root == 2
+
+    reason = build_unread_reason(explorer, dropped=(), not_shown=0)
+    assert "2 listed entr(ies) were dropped" in reason
+    assert ErrorCode.OUTSIDE_ROOT.value in reason
+    for leak in (str(tmp_path), "repo-other", "Secret"):
+        assert leak not in reason
+
+
 def test_the_coverage_reason_is_bounded_and_names_every_fixed_code_only() -> None:
     class Stub:
         files = tuple(f"f{i}.java" for i in range(999_999))
         served: ClassVar[dict[str, str]] = {}
         stopped_by = ErrorCode.RUN_BYTE_CAP
         withheld = 7
+        outside_root = 123_456
 
         def unread(self) -> dict[str, dict[str, int]]:
             full = {

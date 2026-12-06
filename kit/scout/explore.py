@@ -44,7 +44,12 @@ from pathlib import Path
 from typing import Final, Literal
 
 from kit.core.errors import ErrorCode, KitError
-from kit.core.sandbox import Sandbox
+
+# `_parts_under` is imported, not copied: `kit/core/sandbox.py` and `kit/scaffold/factory.py`
+# already hold the two pinned containment tests in this repo (#59, #60) and a third copy is
+# exactly what #63 says not to add. It stays private there because `kit/core/` is a wave-1
+# foundation path this slice does not own, so this slice may read it but not widen it.
+from kit.core.sandbox import Sandbox, _parts_under
 from kit.scout.secrets import looks_secret
 
 __all__ = [
@@ -334,6 +339,7 @@ class Explorer:
         self._failed: set[str] = set()
         self._capped: set[str] = set()
         self._withheld = 0
+        self._outside_root = 0
         self._bytes = 0
         self._stopped_by: ErrorCode | None = None
         self._modules: Counter[str] = Counter()
@@ -358,6 +364,12 @@ class Explorer:
     @property
     def withheld(self) -> int:
         return self._withheld
+
+    @property
+    def outside_root(self) -> int:
+        """Entries the sandbox served from outside the root, which `_relative` refused. A count,
+        never a path: `build_unread_reason` reports it with `sandbox.outside_root` and no name."""
+        return self._outside_root
 
     @property
     def stopped_by(self) -> ErrorCode | None:
@@ -386,10 +398,7 @@ class Explorer:
         # A directory is a name that has listed files beneath it: no second look at the disk.
         parents = {name.partition("/")[0] for name in self._index if "/" in name}
         self._top = tuple(
-            sorted(
-                name + ("/" if name in parents else "")
-                for name in (self._relative(child) for child in children)
-            )
+            sorted(name + ("/" if name in parents else "") for name in self._named(children))
         )
         self._record("list", ".", "see the top level of the tree", "listed", 0)
         return self._top
@@ -397,7 +406,7 @@ class Explorer:
     def list_files(self) -> tuple[str, ...]:
         """Every readable file under the root. Opens nothing and charges no cap."""
         found = self._sandbox.walk(self._root)
-        self._index = tuple(sorted(self._relative(path) for path in found))
+        self._index = tuple(sorted(self._named(found)))
         self._listed = frozenset(self._index)
         self._record("walk", ".", "count every file the sandbox will serve", "listed", 0)
         return self._index
@@ -535,8 +544,33 @@ class Explorer:
 
     # -- internals --------------------------------------------------------------------------
 
-    def _relative(self, path: Path) -> str:
-        return path.relative_to(self._root).as_posix()
+    def _relative(self, path: Path) -> str | None:
+        """The path's name under the root, or `None` if it is not under it.
+
+        Decided here rather than left to `relative_to` raising, which is the shape #60 closed in
+        `kit/core/sandbox.py`: that `ValueError` carries **both absolute paths**, and nothing in
+        this module may put a path into a message, a log line or a step record. Every path that
+        reaches here today comes from `_check_path` and is under the resolved root, so this is a
+        structural refusal rather than a reachable branch -- which is the argument that made the
+        sandbox's own sites look safe until one of them stopped being safe.
+        """
+        parts = _parts_under(path, self._root)
+        if parts is None:
+            return None
+        # `relative_to(root).as_posix()` is "." for the root itself. No caller passes it, but the
+        # two agree rather than this one inventing an empty name for it.
+        return "/".join(parts) or "."
+
+    def _named(self, paths: Iterable[Path]) -> Iterator[str]:
+        """Each path's name under the root. One the sandbox should never have served -- outside
+        the root -- is dropped and counted, never raised and never named. The count reaches
+        `coverage.unread_reason`, so a dropped entry cannot leave a brief looking complete."""
+        for path in paths:
+            name = self._relative(path)
+            if name is None:
+                self._outside_root += 1
+                continue
+            yield name
 
     def _target(self, relative: str) -> str:
         return relative if relative in self._listed else UNLISTED

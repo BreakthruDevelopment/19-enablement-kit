@@ -25,7 +25,7 @@ The committed sample [`sample/legacy-oms/`](sample/legacy-oms/) is a synthetic J
 Every model call goes through app 17's `ModelProvider`. CI and the default demo replay recorded replies and make no model call. The CI workflow has an opt-in live path, which runs only when a repository secret and a pull-request label are both present.
 
 - **`pr-review`** ([`run_review`](kit/review/pipeline.py#L198)): four finding passes (correctness, security, project-rules, tests-coverage), each with its own written criteria file, then a consolidation pass. The diff goes in [fenced with a per-run nonce](kit/review/passes.py#L192) and is treated as data. In the demo, a comment in the diff asks reviewers not to report the injection. That comment is itself reported as SEC-7, and the injection is still reported. The [verdict](kit/review/pipeline.py#L107) is `blocking` or nothing: there is no approve value.
-- **`scout-brief`** ([`run_scout`](kit/scout/pipeline.py#L148)): exploration is done in code by the [`Explorer`](kit/scout/explore.py#L318), which lists, reads and greps through the sandbox and keeps a rolling summary. The model writes the brief from what was served. [`assert_brief_clean`](kit/scout/pipeline.py#L142) runs before it is printed.
+- **`scout-brief`** ([`run_scout`](kit/scout/pipeline.py#L153)): exploration is done in code by the [`Explorer`](kit/scout/explore.py#L323), which lists, reads and greps through the sandbox and keeps a rolling summary. The model writes the brief from what was served. [`assert_brief_clean`](kit/scout/pipeline.py#L147) runs before it is printed.
 - **The sandbox Proxy** ([`Sandbox`](kit/core/sandbox.py#L134)) is the only module that opens a file for the scout or the reviewer. It applies a root allowlist and a deny list (`.git`, `.env*`, `*.pem`, `id_*`, `secrets`, `.claude`) per path segment of the resolved real path, plus byte and file-count caps. Every refusal is reported, never silently skipped.
 
 ## Exam coverage
@@ -35,7 +35,7 @@ App 19 owns 11 statements, including all of Domain 3. Statement 2.4 is **exercis
 | Statement | Subject | Where |
 | --- | --- | --- |
 | 1.7 | Session state, resumption, forking | [`SessionStore.fork`](kit/session/store.py#L97) copies turns up to a named turn and sets `parent_id`. [`resume`](kit/session/resume.py#L173) replays recorded turns through app 17's loop with no model call. |
-| 2.5 | Built-in tools | The scout's [`list_root`](kit/scout/explore.py#L382), [`read`](kit/scout/explore.py#L405) and [`grep`](kit/scout/explore.py#L433), all through the sandbox |
+| 2.5 | Built-in tools | The scout's [`list_root`](kit/scout/explore.py#L394), [`read`](kit/scout/explore.py#L414) and [`grep`](kit/scout/explore.py#L442), all through the sandbox |
 | 3.1 | CLAUDE.md hierarchy | The root [`CLAUDE.md`](kit/scaffold/templates/java-legacy-companion/CLAUDE.md#L1) and closer layers such as [`sql/CLAUDE.md`](kit/scaffold/templates/java-legacy-companion/sql/CLAUDE.md#L1), written by [`write_scaffold`](kit/scaffold/factory.py#L73) |
 | 3.2 | Custom commands and skills | [`commands/review.md`](kit/scaffold/templates/java-legacy-companion/commands/review.md#L2) and [`skills/review-dao/SKILL.md`](kit/scaffold/templates/java-legacy-companion/skills/review-dao/SKILL.md#L2), placed under `.claude/` by [`_REMAP`](kit/scaffold/templates.py#L40) |
 | 3.3 | Path-specific rules | The `paths:` front matter in [`rules/sql.md`](kit/scaffold/templates/java-legacy-companion/rules/sql.md#L2) and its siblings |
@@ -44,7 +44,7 @@ App 19 owns 11 statements, including all of Domain 3. Statement 2.4 is **exercis
 | 3.6 | CI/CD integration | [`kit-review.yml`](.github/workflows/kit-review.yml) runs [`run_ci_review`](kit/review/ci.py#L221) as `ci` on a pull request, posting at most one report |
 | 4.1 | Explicit criteria for precision | Written criteria such as [`SEC-1`](criteria/security.md#L6), parsed by [`parse_criteria`](kit/review/criteria.py#L107). Findings are checked against them in [`grade`](kit/review/passes.py#L294). |
 | 4.6 | Multi-instance and multi-pass review | [`PassName`](kit/review/passes_names.py#L11) (four finding passes plus consolidation), run by [`run_review`](kit/review/pipeline.py#L198) and merged by [`run_consolidation`](kit/review/passes.py#L365) |
-| 5.4 | Context in large codebase exploration | The [rolling summary](kit/scout/explore.py#L514), capped at [`ROLLING_SUMMARY_CHARS`](kit/scout/explore.py#L86), and the stated [`unread_reason`](kit/scout/pipeline.py#L94) |
+| 5.4 | Context in large codebase exploration | The [rolling summary](kit/scout/explore.py#L523), capped at [`ROLLING_SUMMARY_CHARS`](kit/scout/explore.py#L91), and the stated [`unread_reason`](kit/scout/pipeline.py#L94) |
 
 TODO(19.11): `GET /` will serve this map with file and line. That slice is not built yet.
 
