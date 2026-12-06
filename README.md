@@ -26,7 +26,7 @@ Every model call goes through app 17's `ModelProvider`. CI and the default demo 
 
 - **`pr-review`** ([`run_review`](kit/review/pipeline.py#L198)): four finding passes (correctness, security, project-rules, tests-coverage), each with its own written criteria file, then a consolidation pass. The diff goes in [fenced with a per-run nonce](kit/review/passes.py#L192) and is treated as data. In the demo, a comment in the diff asks reviewers not to report the injection. That comment is itself reported as SEC-7, and the injection is still reported. The [verdict](kit/review/pipeline.py#L107) is `blocking` or nothing: there is no approve value.
 - **`scout-brief`** ([`run_scout`](kit/scout/pipeline.py#L148)): exploration is done in code by the [`Explorer`](kit/scout/explore.py#L318), which lists, reads and greps through the sandbox and keeps a rolling summary. The model writes the brief from what was served. [`assert_brief_clean`](kit/scout/pipeline.py#L142) runs before it is printed.
-- **The sandbox Proxy** ([`Sandbox`](kit/core/sandbox.py#L129)) is the only module that opens a file for the scout or the reviewer. It applies a root allowlist and a deny list (`.git`, `.env*`, `*.pem`, `id_*`, `secrets`, `.claude`) per path segment of the resolved real path, plus byte and file-count caps. Every refusal is reported, never silently skipped.
+- **The sandbox Proxy** ([`Sandbox`](kit/core/sandbox.py#L134)) is the only module that opens a file for the scout or the reviewer. It applies a root allowlist and a deny list (`.git`, `.env*`, `*.pem`, `id_*`, `secrets`, `.claude`) per path segment of the resolved real path, plus byte and file-count caps. Every refusal is reported, never silently skipped.
 
 ## Exam coverage
 

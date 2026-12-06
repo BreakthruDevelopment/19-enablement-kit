@@ -14,10 +14,11 @@ from pathlib import Path
 
 import pytest
 
+from kit.core import sandbox as sandbox_module
 from kit.core.config import SandboxLimits
 from kit.core.errors import ErrorCode, KitError
 from kit.core.principals import Principal
-from kit.core.sandbox import DENY_PATTERNS, Sandbox, Usage
+from kit.core.sandbox import DENY_PATTERNS, Sandbox, Usage, _within
 
 
 def _tree(root: Path) -> Path:
@@ -1062,3 +1063,70 @@ def test_a_refusal_does_not_chain_an_exception_carrying_the_path(tmp_path: Path)
     assert caught.value.__cause__ is None
     assert caught.value.__suppress_context__ is True
     assert str(root) not in "".join(traceback.format_exception_only(caught.value))
+
+
+def test_within_is_not_a_string_prefix() -> None:
+    # `_within` is what decides a path is under a root, in the module that is the only thing
+    # that opens a file for the scout or the reviewer. Replacing its body with
+    # `str(candidate).startswith(str(root))` left the whole file green (`#60`).
+    root = Path("/a/repo")
+    assert _within(root, root) is True
+    assert _within(Path("/a/repo/sub/x"), root) is True
+    assert _within(Path("/a/repo-other"), root) is False
+    assert _within(Path("/a/repo-other/x"), root) is False
+
+
+def _string_prefix(candidate: Path, root: Path) -> bool:
+    return str(candidate).startswith(str(root))
+
+
+def test_a_sibling_root_is_refused_even_if_the_prefix_test_lets_it_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The second line of defence: with `_within` wrong, `_containing_root` names a root the path
+    # is not under, and `relative_to` used to raise a bare `ValueError` carrying both absolute
+    # paths. The refusal must be the structured one, reached without relying on `_within`.
+    root = _tree(tmp_path / "repo")
+    (tmp_path / "repo-other").mkdir()
+    (tmp_path / "repo-other" / "x.txt").write_text("secret\n")
+    monkeypatch.setattr(sandbox_module, "_within", _string_prefix)
+    box = _sandbox(root)
+    with pytest.raises(KitError) as caught:
+        box.read_text(tmp_path / "repo-other" / "x.txt")
+    assert caught.value.code is ErrorCode.OUTSIDE_ROOT
+    assert caught.value.category.value == "permission"
+    assert str(tmp_path) not in str(caught.value)
+    assert str(tmp_path) not in repr(caught.value.detail)
+    assert [refusal.code for refusal in box.refusals] == [ErrorCode.OUTSIDE_ROOT]
+
+
+def test_a_sibling_write_root_is_refused_even_if_the_prefix_test_lets_it_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _tree(tmp_path / "repo")
+    target = tmp_path / "target"
+    target.mkdir()
+    (tmp_path / "target-other").mkdir()
+    monkeypatch.setattr(sandbox_module, "_within", _string_prefix)
+    box = Sandbox(Principal.lead("lead"), [root], write_root=target)
+    with pytest.raises(KitError) as caught:
+        box.write_text(str(tmp_path / "target-other" / "x.md"), "x\n")
+    assert caught.value.code is ErrorCode.OUTSIDE_ROOT
+    assert str(tmp_path) not in str(caught.value)
+    assert not (tmp_path / "target-other" / "x.md").exists()
+
+
+def test_a_directory_write_text_creates_is_not_world_writable(tmp_path: Path) -> None:
+    # `mkdir(mode=)` is masked by the umask, so the assertion is made under `umask(0)`: at the
+    # default 022 both 0o755 and 0o777 land on 0o755 and nothing could fail. The file is pinned
+    # by `fchmod`; the directory only has this ceiling, and only the leaf is made with it.
+    root = _tree(tmp_path / "repo")
+    target = tmp_path / "target"
+    target.mkdir()
+    box = Sandbox(Principal.lead("lead"), [root], write_root=target)
+    previous = os.umask(0o000)
+    try:
+        written = box.write_text("docs/CLAUDE.md", "# rules\n")
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE(written.parent.stat().st_mode) == 0o755
