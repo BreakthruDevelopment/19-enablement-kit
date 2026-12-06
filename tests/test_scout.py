@@ -854,7 +854,11 @@ def test_a_dropped_entry_stops_the_reason_claiming_nothing_was_left_unread(
     assert explorer.read("src/Main.java").served
     assert explorer.outside_root == 1
     # The claim is otherwise reachable: every indexed file was read and nothing else refused.
-    assert len(explorer.served) == len(explorer.files)
+    # The sets, not their sizes: `build_unread_reason` decides on `index & served.keys()`, so
+    # equal counts with a served key outside `files` would leave `read < len(index)` and this
+    # test vacuous again -- the failure mode it exists to close, one level up. Equality rather
+    # than containment so an extra served key fails loudly instead of passing quietly.
+    assert explorer.served.keys() == set(explorer.files)
 
     reason = build_unread_reason(explorer, dropped=(), not_shown=0)
     assert "Nothing was left unread" not in reason
