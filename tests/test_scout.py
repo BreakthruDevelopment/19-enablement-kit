@@ -826,6 +826,47 @@ def test_an_entry_served_from_outside_the_root_is_dropped_counted_and_never_name
         assert leak not in reason
 
 
+def test_a_dropped_entry_stops_the_reason_claiming_nothing_was_left_unread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The drop and the completeness claim are one function's, and the order is the control.
+
+    `build_unread_reason` decides "Nothing was left unread and the sandbox refused nothing."
+    from `len(parts) == 1`, read **after** every other sentence is appended. Append the drop's
+    sentence below that check -- or not at all -- and a run that dropped an out-of-root entry
+    reports that nothing was left unread, which is the one thing `coverage` exists to prevent.
+
+    The case only bites when `read == len(index)`, so the one indexed file is actually read:
+    the sibling test above leaves the index unread, where the claim is unreachable anyway and
+    this assertion would pass whatever the order.
+    """
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "Main.java").write_text("class Main {}\n", "utf-8")
+    other = tmp_path / "repo-other"
+    other.mkdir()
+    (other / "Secret.java").write_text("class Secret {}\n", "utf-8")
+    box = open_sandbox(ENGINEER, root)
+    monkeypatch.setattr(box, "walk", _serving_also(box.walk, other / "Secret.java"))
+    explorer = Explorer(box)
+
+    assert explorer.list_files() == ("src/Main.java",)
+    assert explorer.read("src/Main.java").served
+    assert explorer.outside_root == 1
+    # The claim is otherwise reachable: every indexed file was read and nothing else refused.
+    # The sets, not their sizes: `build_unread_reason` decides on `index & served.keys()`, so
+    # equal counts with a served key outside `files` would leave `read < len(index)` and this
+    # test vacuous again -- the failure mode it exists to close, one level up. Equality rather
+    # than containment so an extra served key fails loudly instead of passing quietly.
+    assert explorer.served.keys() == set(explorer.files)
+
+    reason = build_unread_reason(explorer, dropped=(), not_shown=0)
+    assert "Nothing was left unread" not in reason
+    assert ErrorCode.OUTSIDE_ROOT.value in reason
+    for leak in (str(tmp_path), "repo-other", "Secret"):
+        assert leak not in reason
+
+
 def test_the_coverage_reason_is_bounded_and_names_every_fixed_code_only() -> None:
     class Stub:
         files = tuple(f"f{i}.java" for i in range(999_999))
