@@ -82,6 +82,11 @@ DENY_PATTERNS: tuple[str, ...] = (".git", ".env*", "*.pem", "id_*", "secrets", "
 # The mode a written file ends up with. `mkstemp` makes it 0600; this is what the caller
 # expects to find afterwards. The test asserts the octal literal, not this name.
 _FILE_MODE = 0o644
+# The mode of a directory `write_text` creates. Passed to `mkdir`, which the ambient umask can
+# only narrow, never widen, so this is a ceiling the umask may lower. Unlike `_FILE_MODE` it is
+# not applied by `fchmod`, so it is not an exact guarantee. With `parents=True` it also reaches
+# only the leaf directory: any missing ancestor is made with the default mode and the umask.
+_DIR_MODE = 0o755
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,7 +373,10 @@ class Sandbox:
         real = self._real(candidate)
         if not _within(real, write_root):
             self._refuse(ErrorCode.OUTSIDE_ROOT)
-        denied = _denied_pattern(real.relative_to(write_root).parts)
+        parts = _parts_under(real, write_root)
+        if parts is None:
+            self._refuse(ErrorCode.OUTSIDE_ROOT)
+        denied = _denied_pattern(parts)
         if denied is not None:
             self._refuse(ErrorCode.DENIED_NAME, pattern=denied)
         real_status = self._status(real)
@@ -391,7 +399,7 @@ class Sandbox:
         # lists as written. The rename replaces a link rather than following one, which is also
         # the safer answer if one appeared since the check above.
         try:
-            real.parent.mkdir(parents=True, exist_ok=True)
+            real.parent.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
             descriptor, temporary = tempfile.mkstemp(dir=real.parent, prefix=".kit-", suffix=".tmp")
         except (OSError, ValueError) as err:
             self._refuse(ErrorCode.WRITE_FAILED, cause=err)
@@ -451,7 +459,10 @@ class Sandbox:
         root = self._containing_root(real)
         if root is None:
             self._refuse(ErrorCode.OUTSIDE_ROOT)
-        denied = _denied_pattern(real.relative_to(root).parts)
+        parts = _parts_under(real, root)
+        if parts is None:
+            self._refuse(ErrorCode.OUTSIDE_ROOT)
+        denied = _denied_pattern(parts)
         if denied is not None:
             self._refuse(ErrorCode.DENIED_NAME, pattern=denied)
         return real
@@ -526,7 +537,20 @@ def _read_up_to(descriptor: int, limit: int) -> bytes:
 
 
 def _within(candidate: Path, root: Path) -> bool:
+    """Resolved path against resolved root. Not a string prefix: `/repo` is not `/repo-other`."""
     return candidate == root or candidate.is_relative_to(root)
+
+
+def _parts_under(real: Path, root: Path) -> tuple[str, ...] | None:
+    """The segments of `real` below `root`, or None if it is not under it.
+
+    Decided here rather than left to `relative_to` raising a `ValueError` from a caller: that
+    message carries both absolute paths, which no refusal may.
+    """
+    try:
+        return real.relative_to(root).parts
+    except ValueError:
+        return None
 
 
 def _write_all(descriptor: int, data: bytes) -> None:
