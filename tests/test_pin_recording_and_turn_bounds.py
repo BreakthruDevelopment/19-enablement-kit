@@ -81,17 +81,30 @@ def test_a_refine_attempt_turn_may_not_carry_any_opening_field(field: str) -> No
 # -- the turn count of an arm ----------------------------------------------------------------------
 
 
-def test_an_arm_is_accepted_at_24_turns_and_refused_at_25() -> None:
+# Every arm, not just one: `_MAX_TURNS` is spelled at four `max_length=` sites, and padding a
+# single arm leaves the other three free to be widened with the whole suite green. Measured: with
+# only `prefix` covered, raising the `planned` arm's bound alone passed all 1027 tests.
+@pytest.mark.parametrize(
+    ("model", "arm"),
+    [
+        (PlanRecording, "prefix"),
+        (PlanRecording, "planned"),
+        (PlanRecording, "direct"),
+        (RefineRecording, "attempt"),
+    ],
+)
+def test_every_arm_is_accepted_at_24_turns_and_refused_at_25(
+    model: type[PlanRecording] | type[RefineRecording], arm: str
+) -> None:
     def padded(count: int) -> dict[str, Any]:
-        data = _plan()
-        data["description"] = ""
-        template = data["prefix"][0]
-        data["prefix"] = [{**template, "name": f"pad-{i}"} for i in range(count)]
+        data = _plan() if model is PlanRecording else _refine()
+        template = data[arm][0]
+        data[arm] = [{**template, "name": f"pad-{i}"} for i in range(count)]
         return data
 
-    PlanRecording.model_validate(padded(24))
+    model.model_validate(padded(24))
     with pytest.raises(ValidationError):
-        PlanRecording.model_validate(padded(25))
+        model.model_validate(padded(25))
     assert plan_recording._MAX_TURNS == 24
 
 

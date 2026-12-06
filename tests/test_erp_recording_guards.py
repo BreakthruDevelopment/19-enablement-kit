@@ -62,7 +62,7 @@ def test_a_recording_that_lists_a_tool_twice_is_refused() -> None:
     _refused(replace(base, tools=(*base.tools, base.tools[0])))
 
 
-def test_a_recording_that_calls_a_tool_not_read_only_is_refused() -> None:
+def test_a_recording_that_lists_a_tool_not_read_only_is_refused() -> None:
     base = load_recording()
     first = base.tools[0]
     flipped = LiveTool(name=first.name, read_only=False, description=first.description)
