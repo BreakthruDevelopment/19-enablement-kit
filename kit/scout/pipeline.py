@@ -108,6 +108,11 @@ def build_unread_reason(explorer: Explorer, *, dropped: tuple[Dropped, ...], not
     if refusals:
         named = ", ".join(f"{code.value} ({category})" for code, category in refusals)
         parts.append(f"The sandbox refused part of the tree: {named}.")
+    if explorer.outside_root:
+        parts.append(
+            f"{explorer.outside_root} listed entr(ies) were dropped because the sandbox served a "
+            f"path outside the root ({ErrorCode.OUTSIDE_ROOT.value})."
+        )
     if explorer.withheld:
         parts.append(
             f"{explorer.withheld} file(s) were withheld because their content looked like a "

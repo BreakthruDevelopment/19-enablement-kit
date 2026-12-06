@@ -155,6 +155,7 @@ def test_gradle_is_a_kind_and_every_kind_is_countable() -> None:
         served: dict[str, str] = {}  # noqa: RUF012
         stopped_by = None
         withheld = 0
+        outside_root = 0
 
         def unread(self) -> dict[str, dict[str, int]]:
             return {"not_referenced": {kind: 1 for kind in get_args(Kind)}}
