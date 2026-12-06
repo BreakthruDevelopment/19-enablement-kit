@@ -38,12 +38,20 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
 
 from kit.core.principals import Capability, Principal, assert_can
 from kit.scaffold.errors import ScaffoldCode, ScaffoldError
 from kit.scaffold.templates import Kind, LoadedTemplate, check_templates, load_kind
 
 __all__ = ["Manifest", "write_scaffold"]
+
+# The modes `kit new` leaves behind in a client's repository. Named so the two `mkdir` call
+# sites cannot drift apart, and so a change to either is one line in review. The tests assert
+# the octal literals rather than these names: a test that spells its expectation with the
+# constant it guards moves with the constant and pins nothing.
+FILE_MODE: Final = 0o644
+DIR_MODE: Final = 0o755
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,7 +195,7 @@ def _preflight(root: Path, relative: str) -> None:
 
 def _mkdir(path: Path) -> None:
     try:
-        path.mkdir(mode=0o755)
+        path.mkdir(mode=DIR_MODE)
     except (OSError, ValueError):
         raise ScaffoldError(ScaffoldCode.WRITE_FAILED) from None
 
@@ -208,7 +216,7 @@ def _ensure_dir(root: Path, parent: Path, name: str) -> Path:
         raise ScaffoldError(ScaffoldCode.PATH_OCCUPIED)
     if status is None:
         try:
-            candidate.mkdir(mode=0o755)
+            candidate.mkdir(mode=DIR_MODE)
         except FileExistsError:
             # Lost a race. A link that appeared here is the same refusal as one we saw.
             again = _lstat(candidate)
@@ -236,10 +244,16 @@ def _stage(root: Path, item: LoadedTemplate) -> tuple[Path, str]:
     try:
         descriptor, temporary = tempfile.mkstemp(dir=directory, prefix=".kit-", suffix=".tmp")
         _real_inside(root, Path(temporary))
+        # `fchmod` on the descriptor we hold, not `chmod` on the name. `mkstemp` makes the
+        # file 0600 and the mode has to end up 0644, but a name in a directory the client can
+        # write is swappable: between the close and a `chmod` on that name, a racing local
+        # process could put something else there and have it set to 0644. The descriptor
+        # cannot be redirected, so the mode lands on the inode we created. The session store
+        # already does it this way (`kit/session/store.py`).
+        os.fchmod(descriptor, FILE_MODE)
         _write_all(descriptor, item.content)
         os.close(descriptor)
         descriptor = -1
-        os.chmod(temporary, 0o644)
     except ScaffoldError:
         _cleanup_stage(descriptor, temporary)
         raise
