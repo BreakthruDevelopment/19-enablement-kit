@@ -368,7 +368,11 @@ class Explorer:
     @property
     def outside_root(self) -> int:
         """Entries the sandbox served from outside the root, which `_relative` refused. A count,
-        never a path: `build_unread_reason` reports it with `sandbox.outside_root` and no name."""
+        never a path: `build_unread_reason` reports it with `sandbox.outside_root` and no name.
+
+        Drops, not distinct paths: `explore()` lists the tree twice (`list_files` then
+        `list_root`), so one escaping top-level entry served by both counts twice. That is
+        `withheld`'s convention and the reason sentence says "entr(ies)" rather than "paths"."""
         return self._outside_root
 
     @property
