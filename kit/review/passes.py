@@ -8,7 +8,13 @@ than on the text, so only an `end_turn` or `stop_sequence` reply is read at all.
 
 1. *No usable response* -- a provider error, a throttle, the budget gone before the call, a stop
    reason that is not a clean end, text that is not the schema. The pass **failed**. Nothing came
-   back to judge, so it is not `blocking`; the run reports that it could not complete.
+   back to judge, so it is not `blocking`; the run reports that it could not complete. One reply
+   that is "not the schema" is **not** this case: when the text parses as a JSON object whose
+   `findings` is a JSON array, a list longer than the schema bound is counted at the wire, before
+   any field is validated, so adversarial output *was* seen even when the object then fails
+   validation for a second reason. That is a rejected pass, not a failed one; see `PassOverflow`
+   and step 2. That precondition is the whole of it: a truncated flood, or one sending `findings`
+   as an object, is counted by nothing and is a failed pass like any other.
 2. *A response that parsed.* Each finding is then graded **in code**: its `criterion_id` must be an
    entry in this pass's own file (that lookup is also where its severity comes from), and its
    `evidence_quote` must be a substring of the diff. A finding that fails either never enters the
@@ -16,7 +22,8 @@ than on the text, so only an `end_turn` or `stop_sequence` reply is read at all.
    **rejected** -- adversarial or malformed output, fail closed, `blocking` -- and the findings that
    *did* verify stay recorded, because dropping them would reward overflow.
 
-The line between the two is whether a response came back and parsed. It is **not** `is_retryable`:
+The line between the two is whether a response came back and parsed -- with step 1's one exception,
+where a flood is countable before the object validates. It is **not** `is_retryable`:
 that belongs to app 17's `ToolResult`, and budget exhaustion is `business` with `is_retryable:
 false`, so reading it literally would call a throttled run on a clean diff "rejected" and post a
 blocking review on it, which is the one outcome the distinction exists to prevent.
