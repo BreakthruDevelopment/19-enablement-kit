@@ -53,8 +53,10 @@ class PassOverflow(Exception):
     so what arrived is adversarial output rather than no answer at all -- and `rejected` is the
     direction that fails closed: with `output` `None` there is nothing to record, so a pass graded
     clean here would leave the run `complete` with no verdict and `ci` would post a clean report on
-    a malformed flood. `run_finding_pass` returns `REJECTED` with the overflow reason and no
-    findings; `test_an_over_bound_reply_that_is_also_malformed_is_rejected_and_not_clean` pins it.
+    a malformed flood. In that `None` case `run_finding_pass` returns `REJECTED` with the overflow
+    reason and no findings, which
+    `test_an_over_bound_reply_that_is_also_malformed_is_rejected_and_not_clean` pins; when `output`
+    is set it grades normally and what verified stays recorded, as above.
     """
 
     def __init__(self, output: PassOutput | None) -> None:
