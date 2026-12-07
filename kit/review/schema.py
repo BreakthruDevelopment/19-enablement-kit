@@ -48,6 +48,13 @@ class PassOverflow(Exception):
     well formed: the spec keeps a rejected pass's findings in the recorded set because dropping
     them would reward overflow, and that has to hold at 51 as it does at 41. `output` is `None`
     only when the object is invalid for some other reason too.
+
+    **Either way the pass is rejected, never failed.** The overflow is countable before validation,
+    so what arrived is adversarial output rather than no answer at all -- and `rejected` is the
+    direction that fails closed: with `output` `None` there is nothing to record, so a pass graded
+    clean here would leave the run `complete` with no verdict and `ci` would post a clean report on
+    a malformed flood. `run_finding_pass` returns `REJECTED` with the overflow reason and no
+    findings; `test_an_over_bound_reply_that_is_also_malformed_is_rejected_and_not_clean` pins it.
     """
 
     def __init__(self, output: PassOutput | None) -> None:

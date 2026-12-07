@@ -8,7 +8,11 @@ than on the text, so only an `end_turn` or `stop_sequence` reply is read at all.
 
 1. *No usable response* -- a provider error, a throttle, the budget gone before the call, a stop
    reason that is not a clean end, text that is not the schema. The pass **failed**. Nothing came
-   back to judge, so it is not `blocking`; the run reports that it could not complete.
+   back to judge, so it is not `blocking`; the run reports that it could not complete. One reply
+   that is "not the schema" is **not** this case: a `findings` list longer than the schema bound is
+   counted at the wire, before any field is validated, so adversarial output *was* seen even when
+   the object then fails validation for a second reason. That is a rejected pass, not a failed one;
+   see `PassOverflow` and step 2.
 2. *A response that parsed.* Each finding is then graded **in code**: its `criterion_id` must be an
    entry in this pass's own file (that lookup is also where its severity comes from), and its
    `evidence_quote` must be a substring of the diff. A finding that fails either never enters the
