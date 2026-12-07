@@ -325,6 +325,45 @@ def test_the_schema_accepts_fifty_findings_and_the_fifty_first_is_overflow() -> 
     assert MAX_FINDINGS_SCHEMA == 50
 
 
+def test_an_over_bound_reply_that_is_also_malformed_is_rejected_and_not_clean() -> None:
+    """`PassOverflow(None)`: over the schema bound *and* invalid for another reason.
+
+    The sibling of the row above. There the trimmed object validates, so the overflow carries the
+    first `MAX_FINDINGS_SCHEMA` findings and `grade` records them. Here it does not validate, so
+    `PassOverflow` carries no output and `run_finding_pass` has nothing to grade -- and it must
+    still come out **rejected**, because fail-closed is the only safe reading of an answer that was
+    both a flood and malformed.
+
+    Nothing pinned this branch: returning `PassStatus.OK` from it left the whole suite green, and
+    the run then reported itself `complete` with **no verdict**, so `ci` would post a clean report
+    on that flood. That is the injection-to-silence outcome the per-pass cap exists to defeat, and
+    the one `PassOverflow`'s own docstring reasons about. `FAILED` is wrong in the other direction:
+    it posts nothing at all, so one pass talked into a malformed flood would silence a run in which
+    another pass recorded a critical finding. The assertions below therefore pin **rejected**
+    specifically, not merely "not OK", and they pin the verdict and the posted body with it.
+    """
+    # Invalid *inside the kept slice*: the parser trims to the schema bound first, so a finding
+    # beyond it could not make the trimmed object fail. `line: 0` fails the schema's `ge=1`.
+    flood = _minor_findings(MAX_FINDINGS_SCHEMA + 1)
+    flood[0] = {**flood[0], "line": 0}
+
+    with pytest.raises(PassOverflow) as caught:
+        parse_pass_output(json.dumps({"findings": flood}))
+    assert caught.value.output is None
+
+    providers, _ = scripted(security=reply(flood))
+    result = run(demo_diff(), providers)
+    security = result.passes[1]
+    assert security.name is PassName.SECURITY
+    assert security.status is PassStatus.REJECTED
+    assert security.reasons == ("overflow",)
+    assert security.findings == ()  # nothing parsed, so there was nothing to verify or record
+    # Rejected, not failed: a computed verdict and a posted report, rather than silence.
+    assert result.verdict == "blocking"
+    assert result.complete
+    assert "Kit-Verdict: blocking" in render_report(result)
+
+
 def test_the_per_pass_cap_is_forty_and_the_schema_bound_sits_above_it() -> None:
     """The ordering the spec's reasoning rests on, pinned by behaviour and then by value.
 
